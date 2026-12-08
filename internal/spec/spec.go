@@ -31,8 +31,10 @@ type WorkspaceSpec struct {
 
 type BrokerSpec struct {
 	Enabled         bool `yaml:"enabled,omitempty"`
+	Lazy            bool `yaml:"lazy,omitempty"`
 	MaxActivePods   int  `yaml:"max_active_pods,omitempty"`
 	MountTimeoutSec int  `yaml:"mount_timeout_sec,omitempty"`
+	IdleTimeoutSec  int  `yaml:"idle_timeout_sec,omitempty"`
 }
 
 type ToolbusSpec struct {
@@ -55,10 +57,12 @@ type LayerSpec struct {
 }
 
 type PodSpec struct {
-	Image        string                `yaml:"image"`
-	Platform     string                `yaml:"platform,omitempty"`
-	Autostart    *bool                 `yaml:"autostart,omitempty"`
-	Requires     []string              `yaml:"requires,omitempty"`
+	Image          string                `yaml:"image"`
+	Platform       string                `yaml:"platform,omitempty"`
+	Autostart      *bool                 `yaml:"autostart,omitempty"`
+	Lazy           *bool                 `yaml:"lazy,omitempty"`
+	IdleTimeoutSec int                   `yaml:"idle_timeout_sec,omitempty"`
+	Requires       []string              `yaml:"requires,omitempty"`
 	CapAdd       []string              `yaml:"cap_add,omitempty"`
 	SecurityOpt  []string              `yaml:"security_opt,omitempty"`
 	ShmSize      string                `yaml:"shm_size,omitempty"`

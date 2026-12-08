@@ -269,9 +269,18 @@ ToolDock keeps the mounted tool list automatically synchronized whenever Pods st
   - Only the tiny `FROM scratch` `tooldock-broker` sidecar mounts `/var/run/docker.sock`; the Harness and all Tool Pods never see Docker socket.
   - The broker enforces a strict whitelist from `tooldock.yaml` (agents cannot request arbitrary images, caps, or host mounts), labels every dynamic container (`tooldock.managed=true`, `tooldock.project=<project>`), and automatically tears them down on `docker compose down`.
   - Commands exposed to the Harness (see [skills/tooldock/SKILL.md](skills/tooldock/SKILL.md) for an agent-ready skill doc):
-    - `tooldock-available [--json]` — inspect whitelisted Pods (`mounted` vs `available`) and their exported tools
-    - `tooldock-mount <pod> [pod2 ...]` — start whitelisted Pod(s) with full DAG layers and wait until ready on ToolBus
+    - `tooldock-available [--json]` — inspect whitelisted Pods (`mounted`, `lazy`, or `available`) and their exported tools
+    - `tooldock-mount [--quiet] <pod> [pod2 ...]` — start whitelisted Pod(s) with full DAG layers and wait until ready on ToolBus
     - `tooldock-unmount <pod> [pod2 ...]` — stop and remove broker-managed Pod(s) to free memory
+- **Transparent Cold-Start & Idle Auto-Reclaim (`--lazy`, `--idle-timeout`)**:
+  Enable globally via `--lazy` (or `toolbus.broker.lazy: true`) or per-Pod via `lazy: true` in `tooldock.yaml`:
+  ```bash
+  ./bin/tooldock render -f tooldock.yaml -o .tooldock --lazy --idle-timeout 600
+  docker compose -f .tooldock/docker-compose.generated.yml up -d
+  ```
+  - All lazy Pod commands appear immediately on `/opt/tool-shims/bin` and `toolrun --list` (`[lazy]`) with **0 tool containers running**.
+  - On first invocation of any lazy command (including Unix pipelines, `toolrun`, or interactive TTY), `tool-shim` quietly wakes the target Pod via `tooldock-broker` (never writing to `stdout`), then connects **directly** to the Pod's Unix socket. Subsequent warm calls bypass the broker completely with zero proxy overhead.
+  - When `idle_timeout_sec > 0`, `tool-broker` automatically stops & removes idle dynamically mounted Pods (never interrupting active commands) while preserving their shims for instant wake on the next call.
 
 ---
 

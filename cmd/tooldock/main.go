@@ -120,6 +120,8 @@ func cmdRender(args []string) error {
 	pods := fs.String("pods", "", "comma-separated subset of pods to start statically (use 'none' for 0 static pods)")
 	noHarness := fs.Bool("no-harness", false, "omit harness service even if defined in spec")
 	withBroker := fs.Bool("with-broker", false, "enable tooldock-broker sidecar for self-service on-demand mounting")
+	lazy := fs.Bool("lazy", false, "enable transparent cold-start via tooldock-broker (implies --with-broker)")
+	idleTimeout := fs.Int("idle-timeout", 0, "auto-unmount dynamically mounted pods after N idle seconds (0 = disabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -135,11 +137,13 @@ func cmdRender(args []string) error {
 	}
 
 	res, err := render.Render(s, render.Options{
-		SpecDir:    filepath.Dir(*file),
-		OutDir:     *outDir,
-		PodFilter:  filter,
-		NoHarness:  *noHarness,
-		WithBroker: *withBroker,
+		SpecDir:        filepath.Dir(*file),
+		OutDir:         *outDir,
+		PodFilter:      filter,
+		NoHarness:      *noHarness,
+		WithBroker:     *withBroker,
+		Lazy:           *lazy,
+		IdleTimeoutSec: *idleTimeout,
 	})
 	if err != nil {
 		return err
@@ -162,6 +166,6 @@ func printUsage() {
 Usage:
   tooldock validate -f <tooldock.yaml>
   tooldock graph    -f <tooldock.yaml>
-  tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--no-harness]
+  tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
 `)
 }

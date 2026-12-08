@@ -39,6 +39,7 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "tool-shim: load registry from %s: %v\n", socketDir, err)
 		return 126
 	}
+	lazy, _ := toolbus.LoadLazyManifest(socketDir)
 
 	var targetPod string
 	var cmdName string
@@ -51,11 +52,12 @@ func run() int {
 			return 0
 		}
 		if args[0] == "--list" {
-			printList(entries)
+			cat, _, _ := toolbus.BuildCatalogWithLazy(entries, lazy, "first")
+			printList(cat.Pods)
 			return 0
 		}
 		if args[0] == "--catalog" {
-			cat, _, _ := toolbus.BuildCatalog(entries, "first")
+			cat, _, _ := toolbus.BuildCatalogWithLazy(entries, lazy, "first")
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			_ = enc.Encode(cat)
@@ -70,7 +72,7 @@ func run() int {
 		cmdArgs = args[2:]
 		rawExec = true
 	} else {
-		_, routes, _ := toolbus.BuildCatalog(entries, "first")
+		_, routes, _ := toolbus.BuildCatalogWithLazy(entries, lazy, "first")
 		pod, ok := routes[invoked]
 		if !ok {
 			fmt.Fprintf(os.Stderr, "tool-shim: command %q is not currently registered on ToolBus (%s)\n", invoked, socketDir)
@@ -82,25 +84,117 @@ func run() int {
 		rawExec = false
 	}
 
-	var targetEntry *protocol.RegistryEntry
-	for i := range entries {
-		if entries[i].Pod == targetPod {
-			targetEntry = &entries[i]
-			break
-		}
+	// Client-side loop & hop-limit check before dialing or waking a lazy pod.
+	targetEntry := findEntry(entries, targetPod)
+	maxHops := 8
+	if targetEntry != nil && targetEntry.MaxHops > 0 {
+		maxHops = targetEntry.MaxHops
 	}
+	if err := checkClientChain(targetPod, maxHops); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 125
+	}
+
+	// Cold path: if targetPod is not running yet but is advertised as lazy by tool-broker,
+	// transparently wake it via broker.sock (quietly, without touching stdout) and then direct-dial.
+	if targetEntry == nil && lazy != nil && isLazyPod(lazy, targetPod) {
+		if err := wakeLazyPod(lazy.BrokerSocket, targetPod); err != nil {
+			fmt.Fprintf(os.Stderr, "tool-shim: cold-start pod %q failed: %v\n", targetPod, err)
+			return 126
+		}
+		entries, err = toolbus.LoadRegistryEntries(socketDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tool-shim: reload registry after cold-start: %v\n", err)
+			return 126
+		}
+		targetEntry = findEntry(entries, targetPod)
+	}
+
 	if targetEntry == nil {
 		fmt.Fprintf(os.Stderr, "tool-shim: pod %q is not running or not registered in %s\n", targetPod, socketDir)
 		return 127
 	}
 
-	// Client-side loop & hop-limit check before dialing.
-	if err := checkClientChain(targetPod, targetEntry.MaxHops); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 125
+	return execRemote(targetEntry, cmdName, cmdArgs, rawExec)
+}
+
+func findEntry(entries []protocol.RegistryEntry, pod string) *protocol.RegistryEntry {
+	for i := range entries {
+		if entries[i].Pod == pod {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+func isLazyPod(m *protocol.LazyManifest, pod string) bool {
+	for _, p := range m.Pods {
+		if p.Pod == pod {
+			return true
+		}
+	}
+	return false
+}
+
+// wakeLazyPod asks tool-broker to mount targetPod quietly (stdout -> /dev/null so pipelines stay clean).
+func wakeLazyPod(brokerSocket, targetPod string) error {
+	addr := &net.UnixAddr{Name: brokerSocket, Net: "unix"}
+	conn, err := net.DialUnix("unix", nil, addr)
+	if err != nil {
+		return fmt.Errorf("dial broker %s: %w", brokerSocket, err)
+	}
+	defer conn.Close()
+
+	devNullIn, err := os.OpenFile(os.DevNull, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer devNullIn.Close()
+	devNullOut, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer devNullOut.Close()
+
+	req := protocol.ExecRequest{
+		Command:   "tooldock-mount",
+		Args:      []string{"--quiet", targetPod},
+		UseFDPass: true,
+	}
+	if err := toolbus.SendMsgWithFDs(conn, req, int(devNullIn.Fd()), int(devNullOut.Fd()), int(os.Stderr.Fd())); err != nil {
+		return fmt.Errorf("send mount request: %w", err)
 	}
 
-	return execRemote(targetEntry, cmdName, cmdArgs, rawExec)
+	var first protocol.ControlMsg
+	recFDs, leftover, err := toolbus.RecvMsgWithFDs(conn, &first)
+	for _, fd := range recFDs {
+		_ = syscall.Close(fd)
+	}
+	if err != nil {
+		return fmt.Errorf("read broker response: %w", err)
+	}
+	if first.Type == "error" {
+		return fmt.Errorf("%s", first.Message)
+	}
+
+	reader := io.MultiReader(bytes.NewReader(leftover), conn)
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		var msg protocol.ControlMsg
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		switch msg.Type {
+		case "exit":
+			if msg.Code != 0 {
+				return fmt.Errorf("broker mount exited with code %d", msg.Code)
+			}
+			return nil
+		case "error":
+			return fmt.Errorf("%s", msg.Message)
+		}
+	}
+	return fmt.Errorf("broker closed connection before mount completed")
 }
 
 func execRemote(entry *protocol.RegistryEntry, cmdName string, cmdArgs []string, rawExec bool) int {
@@ -350,7 +444,11 @@ func printList(entries []protocol.RegistryEntry) {
 		return
 	}
 	for _, e := range entries {
-		fmt.Printf("pod %-14s (%s)\n", e.Pod, e.Platform)
+		status := e.Status
+		if status == "" {
+			status = "running"
+		}
+		fmt.Printf("pod %-14s [%-7s] (%s)\n", e.Pod, status, e.Platform)
 		for _, exp := range e.Exports {
 			if exp.Summary != "" {
 				fmt.Printf("  - %-18s %s\n", exp.Name, exp.Summary)

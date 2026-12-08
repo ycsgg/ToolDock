@@ -51,6 +51,7 @@ type broker struct {
 	docker     *dockerapi.Client
 	socketPath string
 	regPath    string
+	lazyPath   string
 	lockPath   string
 
 	ctx    context.Context
@@ -114,6 +115,7 @@ func newBroker(cfg protocol.BrokerConfig) *broker {
 		docker:     dockerapi.NewClient(cfg.DockerSocket),
 		socketPath: filepath.Join(cfg.SocketDir, brokerPodID+".sock"),
 		regPath:    filepath.Join(cfg.SocketDir, "registry", brokerPodID+".json"),
+		lazyPath:   filepath.Join(cfg.SocketDir, "lazy.json"),
 		lockPath:   filepath.Join(cfg.SocketDir, ".lock"),
 		ctx:        ctx,
 		cancel:     cancel,
@@ -141,8 +143,22 @@ func (b *broker) run() error {
 		return fmt.Errorf("register: %w", err)
 	}
 
-	log.Printf("tool-broker: ready on %s (project=%s, whitelisted_pods=%d, max_active=%d)",
-		b.socketPath, b.cfg.Project, len(b.cfg.Pods), b.cfg.MaxActivePods)
+	lazyCount := 0
+	for _, p := range b.cfg.Pods {
+		if p.Lazy {
+			lazyCount++
+		}
+	}
+	log.Printf("tool-broker: ready on %s (project=%s, whitelisted_pods=%d, lazy_pods=%d, max_active=%d, idle_timeout=%ds)",
+		b.socketPath, b.cfg.Project, len(b.cfg.Pods), lazyCount, b.cfg.MaxActivePods, b.cfg.IdleTimeoutSec)
+
+	if b.hasAnyIdleTimeout() {
+		b.wg.Add(1)
+		go func() {
+			defer b.wg.Done()
+			b.idleReaperLoop()
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -187,6 +203,7 @@ func (b *broker) run() error {
 func (b *broker) register() error {
 	entry := protocol.RegistryEntry{
 		Pod:       brokerPodID,
+		Status:    "running",
 		Platform:  runtime.GOOS + "/" + runtime.GOARCH,
 		Socket:    b.socketPath,
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
@@ -198,7 +215,39 @@ func (b *broker) register() error {
 	if err != nil {
 		return err
 	}
+
+	var lazyPods []protocol.LazyPodEntry
+	for _, id := range sortedPodIDs(b.cfg.Pods) {
+		p := b.cfg.Pods[id]
+		if !p.Lazy {
+			continue
+		}
+		lazyPods = append(lazyPods, protocol.LazyPodEntry{
+			Pod:      p.Pod,
+			Platform: p.Platform,
+			Exports:  p.Exports,
+		})
+	}
+	var lazyBytes []byte
+	if len(lazyPods) > 0 {
+		manifest := protocol.LazyManifest{
+			BrokerSocket: b.socketPath,
+			Pods:         lazyPods,
+		}
+		lazyBytes, err = json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			return err
+		}
+	}
+
 	return toolbus.WithFileLock(b.lockPath, func() error {
+		if len(lazyBytes) > 0 {
+			if err := toolbus.AtomicWriteFile(b.lazyPath, lazyBytes, 0o644); err != nil {
+				return err
+			}
+		} else {
+			_ = os.Remove(b.lazyPath)
+		}
 		if err := toolbus.AtomicWriteFile(b.regPath, data, 0o644); err != nil {
 			return err
 		}
@@ -209,6 +258,7 @@ func (b *broker) register() error {
 func (b *broker) deregister() {
 	_ = os.Remove(b.socketPath)
 	_ = toolbus.WithFileLock(b.lockPath, func() error {
+		_ = os.Remove(b.lazyPath)
 		_ = os.Remove(b.regPath)
 		return b.syncBusLocked()
 	})
@@ -219,7 +269,8 @@ func (b *broker) syncBusLocked() error {
 	if err != nil {
 		return err
 	}
-	cat, routes, warnings := toolbus.BuildCatalog(entries, b.cfg.ConflictPolicy)
+	lazy, _ := toolbus.LoadLazyManifest(b.cfg.SocketDir)
+	cat, routes, warnings := toolbus.BuildCatalogWithLazy(entries, lazy, b.cfg.ConflictPolicy)
 	for _, w := range warnings {
 		log.Printf("tool-broker: %s", w)
 	}
@@ -348,6 +399,8 @@ func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
 		status := "available"
 		if activeMap[id] {
 			status = "mounted"
+		} else if spec.Lazy {
+			status = "lazy"
 		}
 		infos = append(infos, availablePodInfo{
 			Pod:      id,
@@ -386,28 +439,41 @@ func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
 }
 
 func (b *broker) cmdMount(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(stdout, "Usage: tooldock-mount <pod> [pod2 ...]")
-		if len(args) == 0 {
-			return 2
+	quiet := false
+	var podIDs []string
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Fprintln(stdout, "Usage: tooldock-mount [--quiet] <pod> [pod2 ...]")
+			return 0
+		case "-q", "--quiet":
+			quiet = true
+		default:
+			if s := strings.TrimSpace(a); s != "" {
+				podIDs = append(podIDs, s)
+			}
 		}
-		return 0
+	}
+	if len(podIDs) == 0 {
+		fmt.Fprintln(stderr, "Usage: tooldock-mount [--quiet] <pod> [pod2 ...]")
+		return 2
+	}
+
+	out := stdout
+	if quiet {
+		out = io.Discard
 	}
 
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 
-	for _, podID := range args {
-		podID = strings.TrimSpace(podID)
-		if podID == "" {
-			continue
-		}
+	for _, podID := range podIDs {
 		spec, ok := b.cfg.Pods[podID]
 		if !ok {
 			fmt.Fprintf(stderr, "tooldock-mount: pod %q is not in whitelist (run tooldock-available to inspect allowed pods)\n", podID)
 			return 1
 		}
-		if err := b.mountPodLocked(spec, stdout); err != nil {
+		if err := b.mountPodLocked(spec, out); err != nil {
 			fmt.Fprintf(stderr, "tooldock-mount: pod %q failed: %v\n", podID, err)
 			return 1
 		}
@@ -607,6 +673,93 @@ func (b *broker) unmountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer)
 
 	fmt.Fprintf(stdout, "unmounted: %s\n", spec.Pod)
 	return nil
+}
+
+func (b *broker) hasAnyIdleTimeout() bool {
+	if b.cfg.IdleTimeoutSec > 0 {
+		return true
+	}
+	for _, p := range b.cfg.Pods {
+		if p.IdleTimeoutSec > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *broker) effectiveIdleTimeout(spec protocol.BrokerPodSpec) int {
+	if spec.IdleTimeoutSec > 0 {
+		return spec.IdleTimeoutSec
+	}
+	return b.cfg.IdleTimeoutSec
+}
+
+func (b *broker) idleReaperLoop() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-ticker.C:
+			b.reapIdlePods()
+		}
+	}
+}
+
+type podActivity struct {
+	Pod          string `json:"pod"`
+	Active       int64  `json:"active"`
+	LastUsedUnix int64  `json:"last_used_unix"`
+}
+
+func (b *broker) reapIdlePods() {
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+
+	now := time.Now()
+	for _, id := range sortedPodIDs(b.cfg.Pods) {
+		spec := b.cfg.Pods[id]
+		timeoutSec := b.effectiveIdleTimeout(spec)
+		if timeoutSec <= 0 {
+			continue
+		}
+
+		// Only reap dynamically mounted pods managed by this broker.
+		ctx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
+		existing, err := b.docker.InspectContainer(ctx, spec.ContainerName)
+		cancel()
+		if err != nil || existing == nil || !existing.State.Running || !b.isManagedByMe(existing.Config.Labels) {
+			continue
+		}
+
+		active, lastUsed := b.readPodActivity(id)
+		if active > 0 {
+			continue
+		}
+		if now.Sub(lastUsed) >= time.Duration(timeoutSec)*time.Second {
+			log.Printf("tool-broker: idle-reaping pod %q (idle=%.1fs >= %ds)", id, now.Sub(lastUsed).Seconds(), timeoutSec)
+			if err := b.unmountPodLocked(spec, io.Discard); err != nil {
+				log.Printf("tool-broker: idle-reap pod %q failed: %v", id, err)
+			}
+		}
+	}
+}
+
+func (b *broker) readPodActivity(podID string) (int64, time.Time) {
+	actPath := filepath.Join(b.cfg.SocketDir, "activity", podID+".json")
+	if raw, err := os.ReadFile(actPath); err == nil {
+		var act podActivity
+		if json.Unmarshal(raw, &act) == nil && act.LastUsedUnix > 0 {
+			return act.Active, time.Unix(act.LastUsedUnix, 0)
+		}
+	}
+	regPath := filepath.Join(b.cfg.SocketDir, "registry", podID+".json")
+	if info, err := os.Stat(regPath); err == nil {
+		return 0, info.ModTime()
+	}
+	return 0, time.Now()
 }
 
 func (b *broker) cleanupManagedContainers() {

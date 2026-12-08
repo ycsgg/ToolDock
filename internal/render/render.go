@@ -18,11 +18,13 @@ import (
 )
 
 type Options struct {
-	SpecDir    string
-	OutDir     string
-	PodFilter  []string // optional subset of pods to start statically ("none" starts 0 static pods)
-	NoHarness  bool
-	WithBroker bool
+	SpecDir        string
+	OutDir         string
+	PodFilter      []string // optional subset of pods to start statically ("none" starts 0 static pods)
+	NoHarness      bool
+	WithBroker     bool
+	Lazy           bool // implies WithBroker; enables transparent cold-start for non-autostart pods
+	IdleTimeoutSec int  // optional override for broker idle pod auto-reclaim (seconds)
 }
 
 type Result struct {
@@ -79,9 +81,10 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("mkdir outdir: %w", err)
 	}
 
-	brokerEnabled := opts.WithBroker || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Enabled)
+	globalLazy := opts.Lazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Lazy)
+	brokerEnabled := opts.WithBroker || globalLazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Enabled)
 
-	staticPods, err := selectStaticPods(s, opts.PodFilter)
+	staticPods, err := selectStaticPods(s, opts.PodFilter, globalLazy)
 	if err != nil {
 		return nil, err
 	}
@@ -159,11 +162,16 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 	if brokerEnabled {
 		maxActive := 0
 		mountTimeout := 30
+		idleTimeout := 0
 		if s.Toolbus.Broker != nil {
 			maxActive = s.Toolbus.Broker.MaxActivePods
 			if s.Toolbus.Broker.MountTimeoutSec > 0 {
 				mountTimeout = s.Toolbus.Broker.MountTimeoutSec
 			}
+			idleTimeout = s.Toolbus.Broker.IdleTimeoutSec
+		}
+		if opts.IdleTimeoutSec > 0 {
+			idleTimeout = opts.IdleTimeoutSec
 		}
 		brokerCfg = &protocol.BrokerConfig{
 			Project:         s.Project,
@@ -174,6 +182,7 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			ConflictPolicy:  s.Toolbus.ConflictPolicy,
 			MaxHops:         s.Toolbus.MaxHops,
 			MaxActivePods:   maxActive,
+			IdleTimeoutSec:  idleTimeout,
 			DockerSocket:    "/var/run/docker.sock",
 			MountTimeoutSec: mountTimeout,
 			Pods:            make(map[string]protocol.BrokerPodSpec, len(allPods)),
@@ -279,12 +288,18 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 				bMounts = append(bMounts, bm)
 			}
 
+			podLazy := globalLazy
+			if pod.Lazy != nil {
+				podLazy = *pod.Lazy
+			}
 			brokerCfg.Pods[podID] = protocol.BrokerPodSpec{
 				Pod:            podID,
 				ContainerName:  s.Project + "-dyn-" + podID,
 				ServiceAlias:   "pod-" + podID,
 				Image:          pod.Image,
 				Platform:       pod.Platform,
+				Lazy:           podLazy,
+				IdleTimeoutSec: pod.IdleTimeoutSec,
 				Entrypoint:     entrypoint,
 				WorkingDir:     s.Workspace.MountPath,
 				CapAdd:         pod.CapAdd,
@@ -526,12 +541,22 @@ func allSortedPods(s *spec.Stack) []string {
 	return out
 }
 
-func selectStaticPods(s *spec.Stack, filter []string) ([]string, error) {
+func selectStaticPods(s *spec.Stack, filter []string, globalLazy bool) ([]string, error) {
 	if len(filter) == 0 {
 		var out []string
 		for _, id := range allSortedPods(s) {
 			pod := s.Pods[id]
-			if pod.Autostart != nil && !*pod.Autostart {
+			if pod.Autostart != nil {
+				if *pod.Autostart {
+					out = append(out, id)
+				}
+				continue
+			}
+			podLazy := globalLazy
+			if pod.Lazy != nil {
+				podLazy = *pod.Lazy
+			}
+			if podLazy {
 				continue
 			}
 			out = append(out, id)

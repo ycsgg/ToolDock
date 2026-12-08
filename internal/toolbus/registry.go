@@ -62,20 +62,56 @@ func LoadRegistryEntries(socketDir string) ([]protocol.RegistryEntry, error) {
 	return entries, nil
 }
 
-// BuildCatalog merges registry entries into a live Catalog and resolves command routes.
-// Returns (catalog, commandToPodMap, warnings).
+// LoadLazyManifest reads <socketDir>/lazy.json if present and its broker socket still exists.
+func LoadLazyManifest(socketDir string) (*protocol.LazyManifest, error) {
+	path := filepath.Join(socketDir, "lazy.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var m protocol.LazyManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if m.BrokerSocket != "" {
+		if _, err := os.Stat(m.BrokerSocket); err != nil {
+			return nil, nil
+		}
+	}
+	return &m, nil
+}
+
+// BuildCatalog merges registry entries (without lazy manifest) into a Catalog and route map.
 func BuildCatalog(entries []protocol.RegistryEntry, conflictPolicy string) (protocol.Catalog, map[string]string, []string) {
+	return BuildCatalogWithLazy(entries, nil, conflictPolicy)
+}
+
+// BuildCatalogWithLazy merges active running registry entries with optional lazy pods from tool-broker.
+// Active running pods take precedence; inactive lazy pods remain in routes so their shims stay active.
+func BuildCatalogWithLazy(entries []protocol.RegistryEntry, lazy *protocol.LazyManifest, conflictPolicy string) (protocol.Catalog, map[string]string, []string) {
 	if conflictPolicy == "" {
 		conflictPolicy = "error"
 	}
+	pods := make([]protocol.RegistryEntry, 0, len(entries))
+	runningPods := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if e.Status == "" {
+			e.Status = "running"
+		}
+		runningPods[e.Pod] = true
+		pods = append(pods, e)
+	}
+
 	cat := protocol.Catalog{
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-		Pods:      entries,
 	}
 	routes := make(map[string]string)
 	var warnings []string
 
-	for _, entry := range entries {
+	for _, entry := range pods {
 		for _, exp := range entry.Exports {
 			if ReservedCommands[exp.Name] {
 				warnings = append(warnings, fmt.Sprintf("skip reserved command name %q from pod %q", exp.Name, entry.Pod))
@@ -94,9 +130,42 @@ func BuildCatalog(entries []protocol.RegistryEntry, conflictPolicy string) (prot
 		}
 	}
 
+	if lazy != nil {
+		for _, lp := range lazy.Pods {
+			if runningPods[lp.Pod] {
+				continue
+			}
+			pods = append(pods, protocol.RegistryEntry{
+				Pod:      lp.Pod,
+				Status:   "lazy",
+				Platform: lp.Platform,
+				Socket:   lazy.BrokerSocket,
+				Exports:  lp.Exports,
+			})
+			for _, exp := range lp.Exports {
+				if ReservedCommands[exp.Name] {
+					continue
+				}
+				if _, exists := routes[exp.Name]; exists {
+					continue
+				}
+				routes[exp.Name] = lp.Pod
+				cat.Tools = append(cat.Tools, protocol.CatalogExport{
+					Name:    exp.Name,
+					Pod:     lp.Pod,
+					Summary: exp.Summary,
+				})
+			}
+		}
+	}
+
+	sort.Slice(pods, func(i, j int) bool {
+		return pods[i].Pod < pods[j].Pod
+	})
 	sort.Slice(cat.Tools, func(i, j int) bool {
 		return cat.Tools[i].Name < cat.Tools[j].Name
 	})
+	cat.Pods = pods
 	return cat, routes, warnings
 }
 

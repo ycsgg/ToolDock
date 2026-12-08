@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,11 +38,13 @@ type agent struct {
 	socketPath    string
 	regPath       string
 	lockPath      string
+	activityPath  string
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	activeExecs atomic.Int64
 	mu          sync.Mutex
 	activeProcs map[int]struct{}
 }
@@ -130,6 +133,7 @@ func newAgent(cfg protocol.PodConfig) *agent {
 		socketPath:    filepath.Join(cfg.SocketDir, cfg.Pod+".sock"),
 		regPath:       filepath.Join(cfg.SocketDir, "registry", cfg.Pod+".json"),
 		lockPath:      filepath.Join(cfg.SocketDir, ".lock"),
+		activityPath:  filepath.Join(cfg.SocketDir, "activity", cfg.Pod+".json"),
 		ctx:           ctx,
 		cancel:        cancel,
 		activeProcs:   make(map[int]struct{}),
@@ -162,6 +166,7 @@ func (a *agent) run() error {
 		_ = ln.Close()
 		return fmt.Errorf("register: %w", err)
 	}
+	a.writeActivity()
 	a.syncLocalArchShims()
 
 	log.Printf("tool-agent[%s]: ready on %s (arch=%s, exports=%d, daemons=%d)",
@@ -244,10 +249,16 @@ func (a *agent) register() error {
 
 func (a *agent) deregister() {
 	_ = os.Remove(a.socketPath)
+	_ = os.Remove(a.activityPath)
 	_ = toolbus.WithFileLock(a.lockPath, func() error {
 		_ = os.Remove(a.regPath)
 		return a.syncBusLocked()
 	})
+}
+
+func (a *agent) writeActivity() {
+	payload := fmt.Sprintf(`{"pod":%q,"active":%d,"last_used_unix":%d}`, a.cfg.Pod, a.activeExecs.Load(), time.Now().Unix())
+	_ = toolbus.AtomicWriteFile(a.activityPath, []byte(payload), 0o644)
 }
 
 func (a *agent) syncBusLocked() error {
@@ -255,7 +266,8 @@ func (a *agent) syncBusLocked() error {
 	if err != nil {
 		return err
 	}
-	cat, routes, warnings := toolbus.BuildCatalog(entries, a.cfg.ConflictPolicy)
+	lazy, _ := toolbus.LoadLazyManifest(a.cfg.SocketDir)
+	cat, routes, warnings := toolbus.BuildCatalogWithLazy(entries, lazy, a.cfg.ConflictPolicy)
 	for _, w := range warnings {
 		log.Printf("tool-agent[%s]: %s", a.cfg.Pod, w)
 	}
@@ -284,7 +296,8 @@ func (a *agent) syncLocalArchShims() {
 	if err != nil {
 		return
 	}
-	_, routes, _ := toolbus.BuildCatalog(entries, a.cfg.ConflictPolicy)
+	lazy, _ := toolbus.LoadLazyManifest(a.cfg.SocketDir)
+	_, routes, _ := toolbus.BuildCatalogWithLazy(entries, lazy, a.cfg.ConflictPolicy)
 	localSrc := filepath.Join(a.cfg.ToolbusRoot, "arch", a.podArchSlug, "tool-shim")
 	if _, err := os.Stat(localSrc); err != nil {
 		localSrc = filepath.Join(a.cfg.ToolbusRoot, "bin", "tool-shim")
@@ -421,6 +434,12 @@ func (a *agent) superviseDaemon(d protocol.DaemonSpec) {
 
 func (a *agent) handleConn(conn *net.UnixConn) {
 	defer conn.Close()
+	a.activeExecs.Add(1)
+	a.writeActivity()
+	defer func() {
+		a.activeExecs.Add(-1)
+		a.writeActivity()
+	}()
 
 	var req protocol.ExecRequest
 	fds, leftover, err := toolbus.RecvMsgWithFDs(conn, &req)

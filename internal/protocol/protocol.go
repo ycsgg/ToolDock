@@ -59,6 +59,8 @@ type BrokerPodSpec struct {
 	ServiceAlias   string            `json:"service_alias"`
 	Image          string            `json:"image"`
 	Platform       string            `json:"platform,omitempty"`
+	Lazy           bool              `json:"lazy,omitempty"`
+	IdleTimeoutSec int               `json:"idle_timeout_sec,omitempty"`
 	Entrypoint     []string          `json:"entrypoint"`
 	WorkingDir     string            `json:"working_dir"`
 	CapAdd         []string          `json:"cap_add,omitempty"`
@@ -81,9 +83,24 @@ type BrokerConfig struct {
 	ConflictPolicy  string                   `json:"conflict_policy"`
 	MaxHops         int                      `json:"max_hops"`
 	MaxActivePods   int                      `json:"max_active_pods,omitempty"`
+	IdleTimeoutSec  int                      `json:"idle_timeout_sec,omitempty"`
 	DockerSocket    string                   `json:"docker_socket,omitempty"`
 	MountTimeoutSec int                      `json:"mount_timeout_sec,omitempty"`
 	Pods            map[string]BrokerPodSpec `json:"pods"`
+}
+
+// LazyPodEntry advertises a pod that can be transparently cold-started via tool-broker on first call.
+type LazyPodEntry struct {
+	Pod      string          `json:"pod"`
+	Platform string          `json:"platform,omitempty"`
+	Exports  []CatalogExport `json:"exports,omitempty"`
+}
+
+// LazyManifest is written by tool-broker to <socket_dir>/lazy.json so tool-shim and tool-agent
+// preserve lazy command symlinks and can trigger transparent cold-start.
+type LazyManifest struct {
+	BrokerSocket string         `json:"broker_socket"`
+	Pods         []LazyPodEntry `json:"pods"`
 }
 
 // CatalogExport is the external-facing description of an exported command.
@@ -96,6 +113,7 @@ type CatalogExport struct {
 // RegistryEntry is written by each running tool-agent into <socket_dir>/registry/<pod>.json.
 type RegistryEntry struct {
 	Pod        string          `json:"pod"`
+	Status     string          `json:"status,omitempty"` // running | lazy
 	Platform   string          `json:"platform"`
 	Socket     string          `json:"socket"`
 	StartedAt  string          `json:"started_at"`
