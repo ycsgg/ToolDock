@@ -29,15 +29,22 @@ type WorkspaceSpec struct {
 	MountPath string `yaml:"mount_path,omitempty"`
 }
 
+type BrokerSpec struct {
+	Enabled         bool `yaml:"enabled,omitempty"`
+	MaxActivePods   int  `yaml:"max_active_pods,omitempty"`
+	MountTimeoutSec int  `yaml:"mount_timeout_sec,omitempty"`
+}
+
 type ToolbusSpec struct {
-	Image          string   `yaml:"image,omitempty"`
-	SocketDir      string   `yaml:"socket_dir,omitempty"`
-	ShimDir        string   `yaml:"shim_dir,omitempty"`
-	ToolbusRoot    string   `yaml:"toolbus_root,omitempty"`
-	HarnessArch    string   `yaml:"harness_arch,omitempty"`
-	ConflictPolicy string   `yaml:"conflict_policy,omitempty"` // error | first
-	MaxHops        int      `yaml:"max_hops,omitempty"`
-	ForwardEnv     []string `yaml:"forward_env,omitempty"`
+	Image          string      `yaml:"image,omitempty"`
+	SocketDir      string      `yaml:"socket_dir,omitempty"`
+	ShimDir        string      `yaml:"shim_dir,omitempty"`
+	ToolbusRoot    string      `yaml:"toolbus_root,omitempty"`
+	HarnessArch    string      `yaml:"harness_arch,omitempty"`
+	ConflictPolicy string      `yaml:"conflict_policy,omitempty"` // error | first
+	MaxHops        int         `yaml:"max_hops,omitempty"`
+	ForwardEnv     []string    `yaml:"forward_env,omitempty"`
+	Broker         *BrokerSpec `yaml:"broker,omitempty"`
 }
 
 type LayerSpec struct {
@@ -50,11 +57,13 @@ type LayerSpec struct {
 type PodSpec struct {
 	Image        string                `yaml:"image"`
 	Platform     string                `yaml:"platform,omitempty"`
+	Autostart    *bool                 `yaml:"autostart,omitempty"`
 	Requires     []string              `yaml:"requires,omitempty"`
 	CapAdd       []string              `yaml:"cap_add,omitempty"`
 	SecurityOpt  []string              `yaml:"security_opt,omitempty"`
 	ShmSize      string                `yaml:"shm_size,omitempty"`
 	NetworkMode  string                `yaml:"network_mode,omitempty"`
+	ExtraHosts   []string              `yaml:"extra_hosts,omitempty"`
 	ExtraVolumes []string              `yaml:"extra_volumes,omitempty"`
 	Env          protocol.EnvOps       `yaml:"env,omitempty"`
 	Daemons      []protocol.DaemonSpec `yaml:"daemons,omitempty"`
@@ -67,6 +76,7 @@ type HarnessSpec struct {
 	Command      []string          `yaml:"command,omitempty"`
 	Env          map[string]string `yaml:"env,omitempty"`
 	ExtraVolumes []string          `yaml:"extra_volumes,omitempty"`
+	ExtraHosts   []string          `yaml:"extra_hosts,omitempty"`
 	NetworkMode  string            `yaml:"network_mode,omitempty"`
 	Ports        []string          `yaml:"ports,omitempty"`
 }
@@ -164,7 +174,15 @@ func (s *Stack) Validate() error {
 	}
 
 	exportOwners := make(map[string]string)
+	brokerReservedExports := map[string]bool{
+		"tooldock-available": true,
+		"tooldock-mount":     true,
+		"tooldock-unmount":   true,
+	}
 	for _, podID := range sortedKeys(s.Pods) {
+		if podID == "broker" {
+			return fmt.Errorf("pod id %q is reserved for tooldock-broker", podID)
+		}
 		pod := s.Pods[podID]
 		if strings.TrimSpace(pod.Image) == "" {
 			return fmt.Errorf("pod %q: image is required", podID)
@@ -190,7 +208,7 @@ func (s *Stack) Validate() error {
 			if strings.Contains(exp.Name, "/") {
 				return fmt.Errorf("pod %q: export name %q cannot contain '/'", podID, exp.Name)
 			}
-			if toolbus.ReservedCommands[exp.Name] {
+			if toolbus.ReservedCommands[exp.Name] || brokerReservedExports[exp.Name] {
 				return fmt.Errorf("pod %q: export name %q is reserved by ToolBus", podID, exp.Name)
 			}
 			if strings.TrimSpace(exp.Bin) == "" {

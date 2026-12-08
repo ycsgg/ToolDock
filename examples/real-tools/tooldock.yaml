@@ -1,0 +1,169 @@
+version: 1
+project: tooldock-real
+
+workspace:
+  host_path: ./workspace
+  mount_path: /workspace
+
+toolbus:
+  image: tooldock/toolbus:local
+  socket_dir: /run/toolbus
+  shim_dir: /opt/tool-shims/bin
+  conflict_policy: error
+  max_hops: 8
+
+# Reusable read-only OCI image layers (DAG)
+layers:
+  rt-python312:
+    image: tooldock/real-rt-python312:local
+    mount_target: /opt/rt/py312
+    env:
+      set:
+        PYTHONHOME: /opt/rt/py312
+        PYTHONDONTWRITEBYTECODE: "1"
+      prepend:
+        PATH: /opt/rt/py312/bin
+        LD_LIBRARY_PATH: /opt/rt/py312/lib
+
+  pkg-crypto-py:
+    image: tooldock/real-pkg-crypto-py:local
+    mount_target: /opt/pkgs/crypto-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PYTHONPATH: /opt/pkgs/crypto-py/site-packages
+
+  pkg-sqlmap:
+    image: tooldock/real-pkg-sqlmap:local
+    mount_target: /opt/pkgs/sqlmap
+    requires: [rt-python312]
+    env:
+      prepend:
+        PATH: /opt/pkgs/sqlmap/bin
+        PYTHONPATH: /opt/pkgs/sqlmap/site-packages
+
+  rt-jdk21:
+    image: tooldock/real-rt-jdk21:local
+    mount_target: /opt/rt/jdk21
+    env:
+      set:
+        JAVA_HOME: /opt/rt/jdk21
+      prepend:
+        PATH: /opt/rt/jdk21/bin
+
+  pkg-jadx:
+    image: tooldock/real-pkg-jadx:local
+    mount_target: /opt/pkgs/jadx
+    requires: [rt-jdk21]
+    env:
+      prepend:
+        PATH: /opt/pkgs/jadx/bin
+
+pods:
+  # 1a. Bare stock debian:bookworm-slim (NO Python installed) + shared rt-python312 + pkg-crypto-py
+  crypto:
+    image: debian:bookworm-slim
+    requires: [pkg-crypto-py]
+    exports:
+      - name: crypto-python
+        bin: /opt/rt/py312/bin/python3
+        summary: "Python 3.12 with numpy, z3-solver, pycryptodome, gmssl (via shared rt-python312)"
+
+  # 1b. Second bare stock debian:bookworm-slim sharing the EXACT SAME rt-python312 + pkg-sqlmap
+  web:
+    image: debian:bookworm-slim
+    requires: [pkg-sqlmap]
+    exports:
+      - name: sqlmap
+        bin: /opt/pkgs/sqlmap/bin/sqlmap
+        summary: "sqlmap SQL injection scanner (sharing rt-python312)"
+
+  # 2. Isolated SYS_PTRACE pod for real ELF debugging (gdb) & pwntools
+  pwn:
+    image: tooldock/real-pod-pwn:local
+    cap_add: [SYS_PTRACE]
+    security_opt: ["seccomp:unconfined"]
+    exports:
+      - name: gdb
+        bin: /usr/bin/gdb
+        summary: "GNU Debugger with SYS_PTRACE"
+      - name: pwn-gcc
+        bin: /usr/bin/gcc
+        summary: "GCC compiler inside pod-pwn"
+      - name: pwn-python
+        bin: /usr/bin/python3
+        summary: "Python 3 with pwntools"
+
+  # 3. Native ARM64 RE pod: radare2 + shared rt-jdk21 + pkg-jadx (no Java baked into pod image)
+  re:
+    image: tooldock/real-pod-re:local
+    requires: [pkg-jadx]
+    exports:
+      - name: r2
+        bin: /usr/bin/r2
+        summary: "radare2 binary analysis framework"
+      - name: jadx
+        bin: /opt/pkgs/jadx/bin/jadx
+        summary: "JADX Java/DEX decompiler (via shared rt-jdk21)"
+      - name: javac
+        bin: /opt/rt/jdk21/bin/javac
+        summary: "JDK 21 compiler (via shared rt-jdk21)"
+
+  # 4. Network capability isolated pod (CAP_NET_RAW / CAP_NET_ADMIN)
+  net:
+    image: tooldock/real-pod-net:local
+    cap_add: [NET_RAW, NET_ADMIN]
+    exports:
+      - name: nmap
+        bin: /usr/bin/nmap
+        summary: "nmap network scanner with NET_RAW/NET_ADMIN isolation"
+
+  # 5. Stateful Daemon Pod: supervised headless Chromium CDP
+  browser:
+    image: tooldock/real-pod-browser:local
+    shm_size: 1gb
+    daemons:
+      - name: chromium-cdp
+        cmd:
+          - /usr/bin/chromium
+          - --headless=new
+          - --no-sandbox
+          - --disable-gpu
+          - --disable-dev-shm-usage
+          - --remote-debugging-address=127.0.0.1
+          - --remote-debugging-port=9222
+          - about:blank
+        restart: on-failure
+        ready_cmd: ["curl", "-sf", "http://127.0.0.1:9222/json/version"]
+        ready_timeout_sec: 20
+    exports:
+      - name: browser-cdp
+        bin: /usr/bin/curl
+        prepend_args: ["-sf", "http://127.0.0.1:9222/json/version"]
+        summary: "Inspect running headless Chromium CDP daemon metadata"
+      - name: browser-dump
+        bin: /usr/bin/chromium
+        prepend_args: ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom"]
+        summary: "Render a URL or /workspace HTML file with JS execution and output DOM"
+
+  # 6. Heavyweight math Pod (on-demand): SageMath with built-in fpylll, numpy, GMP/FLINT/PARI
+  sage:
+    image: tooldock/real-pod-sage:local
+    autostart: false
+    exports:
+      - name: sage
+        bin: /usr/bin/sage
+        summary: "SageMath CAS with built-in fpylll, numpy, FLINT, PARI/GP"
+      - name: sage-python
+        bin: /usr/bin/sage
+        prepend_args: ["-python"]
+        summary: "SageMath internal Python with fpylll and numpy"
+
+# Blackbox Harness container running OpenAI Codex CLI (has NONE of the 10 tools installed)
+harness:
+  image: tooldock/real-harness-codex:local
+  command: ["sleep", "infinity"]
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  env:
+    CODEX_API_KEY: "replace-with-your-api-key"

@@ -44,6 +44,48 @@ type PodConfig struct {
 	Exports        []ExportSpec `json:"exports,omitempty"`
 }
 
+// BrokerMountSpec describes a Docker Engine API mount for a whitelisted Pod.
+type BrokerMountSpec struct {
+	Type     string `json:"type"` // image | bind | volume
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+// BrokerPodSpec is the immutable whitelist entry rendered per-Pod for tool-broker.
+type BrokerPodSpec struct {
+	Pod            string            `json:"pod"`
+	ContainerName  string            `json:"container_name"`
+	ServiceAlias   string            `json:"service_alias"`
+	Image          string            `json:"image"`
+	Platform       string            `json:"platform,omitempty"`
+	Entrypoint     []string          `json:"entrypoint"`
+	WorkingDir     string            `json:"working_dir"`
+	CapAdd         []string          `json:"cap_add,omitempty"`
+	SecurityOpt    []string          `json:"security_opt,omitempty"`
+	ShmSizeBytes   int64             `json:"shm_size_bytes,omitempty"`
+	NetworkMode    string            `json:"network_mode,omitempty"`
+	ComposeNetwork string            `json:"compose_network,omitempty"`
+	Mounts         []BrokerMountSpec `json:"mounts"`
+	Layers         []string          `json:"layers,omitempty"`
+	Exports        []CatalogExport   `json:"exports,omitempty"`
+}
+
+// BrokerConfig is rendered by `tooldock render --with-broker` and mounted read-only into tool-broker.
+type BrokerConfig struct {
+	Project         string                   `json:"project"`
+	HarnessArch     string                   `json:"harness_arch"`
+	SocketDir       string                   `json:"socket_dir"`
+	ShimDir         string                   `json:"shim_dir"`
+	ToolbusRoot     string                   `json:"toolbus_root"`
+	ConflictPolicy  string                   `json:"conflict_policy"`
+	MaxHops         int                      `json:"max_hops"`
+	MaxActivePods   int                      `json:"max_active_pods,omitempty"`
+	DockerSocket    string                   `json:"docker_socket,omitempty"`
+	MountTimeoutSec int                      `json:"mount_timeout_sec,omitempty"`
+	Pods            map[string]BrokerPodSpec `json:"pods"`
+}
+
 // CatalogExport is the external-facing description of an exported command.
 type CatalogExport struct {
 	Name    string `json:"name"`

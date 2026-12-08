@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,14 +20,17 @@ import (
 type Options struct {
 	SpecDir    string
 	OutDir     string
-	PodFilter  []string // optional subset of pods to assemble
+	PodFilter  []string // optional subset of pods to start statically ("none" starts 0 static pods)
 	NoHarness  bool
+	WithBroker bool
 }
 
 type Result struct {
 	ComposePath  string
 	CatalogPath  string
 	SnippetPath  string
+	ProfilePath  string
+	BrokerPath   string
 	RenderedPods []string
 }
 
@@ -49,6 +53,7 @@ type composeService struct {
 	SecurityOpt []string          `yaml:"security_opt,omitempty"`
 	ShmSize     string            `yaml:"shm_size,omitempty"`
 	NetworkMode string            `yaml:"network_mode,omitempty"`
+	ExtraHosts  []string          `yaml:"extra_hosts,omitempty"`
 	Ports       []string          `yaml:"ports,omitempty"`
 	DependsOn   []string          `yaml:"depends_on,omitempty"`
 }
@@ -74,25 +79,42 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("mkdir outdir: %w", err)
 	}
 
-	selectedPods, err := selectPods(s, opts.PodFilter)
+	brokerEnabled := opts.WithBroker || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Enabled)
+
+	staticPods, err := selectStaticPods(s, opts.PodFilter)
 	if err != nil {
 		return nil, err
+	}
+	staticSet := make(map[string]bool, len(staticPods))
+	for _, id := range staticPods {
+		staticSet[id] = true
+	}
+
+	allPods := allSortedPods(s)
+	podsToConfig := staticPods
+	if brokerEnabled {
+		// Broker whitelists all pods declared in tooldock.yaml so any pod can be mounted on demand.
+		podsToConfig = allPods
 	}
 
 	busVolKey := "toolbus-bus"
 	shimsVolKey := "toolbus-shims"
 	wsVolKey := "workspace"
+	busVolName := s.Project + "-toolbus-bus"
+	shimsVolName := s.Project + "-toolbus-shims"
+	wsVolName := s.Project + "-workspace"
 
 	cf := composeFile{
 		Name:     s.Project,
-		Services: make(map[string]composeService, len(selectedPods)+1),
+		Services: make(map[string]composeService, len(staticPods)+2),
 		Volumes: map[string]composeVolDef{
-			busVolKey:   {Name: s.Project + "-toolbus-bus"},
-			shimsVolKey: {Name: s.Project + "-toolbus-shims"},
+			busVolKey:   {Name: busVolName},
+			shimsVolKey: {Name: shimsVolName},
 		},
 	}
 
 	var workspaceMount any
+	var brokerWSMount protocol.BrokerMountSpec
 	if strings.TrimSpace(s.Workspace.HostPath) != "" {
 		wsHost := s.Workspace.HostPath
 		if !filepath.IsAbs(wsHost) {
@@ -110,11 +132,21 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			Source: absWS,
 			Target: s.Workspace.MountPath,
 		}
+		brokerWSMount = protocol.BrokerMountSpec{
+			Type:   "bind",
+			Source: absWS,
+			Target: s.Workspace.MountPath,
+		}
 	} else {
-		cf.Volumes[wsVolKey] = composeVolDef{Name: s.Project + "-workspace"}
+		cf.Volumes[wsVolKey] = composeVolDef{Name: wsVolName}
 		workspaceMount = composeMount{
 			Type:   "volume",
 			Source: wsVolKey,
+			Target: s.Workspace.MountPath,
+		}
+		brokerWSMount = protocol.BrokerMountSpec{
+			Type:   "volume",
+			Source: wsVolName,
 			Target: s.Workspace.MountPath,
 		}
 	}
@@ -123,8 +155,33 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 
-	var podServiceNames []string
-	for _, podID := range selectedPods {
+	var brokerCfg *protocol.BrokerConfig
+	if brokerEnabled {
+		maxActive := 0
+		mountTimeout := 30
+		if s.Toolbus.Broker != nil {
+			maxActive = s.Toolbus.Broker.MaxActivePods
+			if s.Toolbus.Broker.MountTimeoutSec > 0 {
+				mountTimeout = s.Toolbus.Broker.MountTimeoutSec
+			}
+		}
+		brokerCfg = &protocol.BrokerConfig{
+			Project:         s.Project,
+			HarnessArch:     s.Toolbus.HarnessArch,
+			SocketDir:       s.Toolbus.SocketDir,
+			ShimDir:         s.Toolbus.ShimDir,
+			ToolbusRoot:     "/",
+			ConflictPolicy:  s.Toolbus.ConflictPolicy,
+			MaxHops:         s.Toolbus.MaxHops,
+			MaxActivePods:   maxActive,
+			DockerSocket:    "/var/run/docker.sock",
+			MountTimeoutSec: mountTimeout,
+			Pods:            make(map[string]protocol.BrokerPodSpec, len(allPods)),
+		}
+	}
+
+	var dependServices []string
+	for _, podID := range podsToConfig {
 		pod := s.Pods[podID]
 		resolvedLayers, err := s.ResolvePodLayers(podID)
 		if err != nil {
@@ -133,7 +190,9 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 
 		// Build topological env steps: layers in DAG order, then pod env last.
 		var envSteps []protocol.EnvOps
+		var layerIDs []string
 		for _, rl := range resolvedLayers {
+			layerIDs = append(layerIDs, rl.ID)
 			if hasEnvOps(rl.Spec.Env) {
 				envSteps = append(envSteps, rl.Spec.Env)
 			}
@@ -179,6 +238,69 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 
 		// Choose matching static tool-agent binary inside the mounted toolbus image.
 		agentBin := filepath.Join(s.Toolbus.ToolbusRoot, "arch", toolbus.ArchSlug(podPlatform), "tool-agent")
+		entrypoint := []string{agentBin, "--config", "/etc/tooldock/pod.json"}
+
+		regExports := make([]protocol.CatalogExport, 0, len(pod.Exports))
+		for _, exp := range pod.Exports {
+			regExports = append(regExports, protocol.CatalogExport{
+				Name:    exp.Name,
+				Pod:     podID,
+				Summary: exp.Summary,
+			})
+		}
+
+		if brokerCfg != nil {
+			shmBytes, err := parseByteSize(pod.ShmSize)
+			if err != nil {
+				return nil, fmt.Errorf("pod %q shm_size %q: %w", podID, pod.ShmSize, err)
+			}
+			bMounts := []protocol.BrokerMountSpec{
+				{Type: "image", Source: s.Toolbus.Image, Target: s.Toolbus.ToolbusRoot, ReadOnly: true},
+			}
+			for _, rl := range resolvedLayers {
+				bMounts = append(bMounts, protocol.BrokerMountSpec{
+					Type:     "image",
+					Source:   rl.Spec.Image,
+					Target:   rl.Spec.MountTarget,
+					ReadOnly: true,
+				})
+			}
+			bMounts = append(bMounts,
+				brokerWSMount,
+				protocol.BrokerMountSpec{Type: "volume", Source: busVolName, Target: s.Toolbus.SocketDir},
+				protocol.BrokerMountSpec{Type: "volume", Source: shimsVolName, Target: s.Toolbus.ShimDir},
+				protocol.BrokerMountSpec{Type: "bind", Source: absCfgPath, Target: "/etc/tooldock/pod.json", ReadOnly: true},
+			)
+			for _, extra := range pod.ExtraVolumes {
+				bm, err := parseExtraVolume(extra, opts.SpecDir)
+				if err != nil {
+					return nil, fmt.Errorf("pod %q extra_volume %q: %w", podID, extra, err)
+				}
+				bMounts = append(bMounts, bm)
+			}
+
+			brokerCfg.Pods[podID] = protocol.BrokerPodSpec{
+				Pod:            podID,
+				ContainerName:  s.Project + "-dyn-" + podID,
+				ServiceAlias:   "pod-" + podID,
+				Image:          pod.Image,
+				Platform:       pod.Platform,
+				Entrypoint:     entrypoint,
+				WorkingDir:     s.Workspace.MountPath,
+				CapAdd:         pod.CapAdd,
+				SecurityOpt:    pod.SecurityOpt,
+				ShmSizeBytes:   shmBytes,
+				NetworkMode:    pod.NetworkMode,
+				ComposeNetwork: s.Project + "_default",
+				Mounts:         bMounts,
+				Layers:         layerIDs,
+				Exports:        regExports,
+			}
+		}
+
+		if !staticSet[podID] {
+			continue
+		}
 
 		mounts := []any{
 			// 1. Inject ToolBus runtime read-only into unmodified Pod image.
@@ -210,30 +332,22 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		}
 
 		svcName := "pod-" + podID
-		podServiceNames = append(podServiceNames, svcName)
+		dependServices = append(dependServices, svcName)
 		cf.Services[svcName] = composeService{
 			Image:       pod.Image,
 			Platform:    pod.Platform,
 			Init:        true,
-			Entrypoint:  []string{agentBin, "--config", "/etc/tooldock/pod.json"},
+			Entrypoint:  entrypoint,
 			WorkingDir:  s.Workspace.MountPath,
 			Volumes:     mounts,
 			CapAdd:      pod.CapAdd,
 			SecurityOpt: pod.SecurityOpt,
 			ShmSize:     pod.ShmSize,
 			NetworkMode: pod.NetworkMode,
+			ExtraHosts:  pod.ExtraHosts,
 		}
 
-		regExports := make([]protocol.CatalogExport, 0, len(pod.Exports))
-		for _, exp := range pod.Exports {
-			ce := protocol.CatalogExport{
-				Name:    exp.Name,
-				Pod:     podID,
-				Summary: exp.Summary,
-			}
-			regExports = append(regExports, ce)
-			plannedCatalog.Tools = append(plannedCatalog.Tools, ce)
-		}
+		plannedCatalog.Tools = append(plannedCatalog.Tools, regExports...)
 		plannedCatalog.Pods = append(plannedCatalog.Pods, protocol.RegistryEntry{
 			Pod:      podID,
 			Platform: podPlatform,
@@ -242,9 +356,55 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		})
 	}
 
+	var brokerPath string
+	if brokerCfg != nil {
+		brokerPath = filepath.Join(opts.OutDir, "configs", "broker.json")
+		brokerBytes, err := json.MarshalIndent(brokerCfg, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := toolbus.AtomicWriteFile(brokerPath, brokerBytes, 0o644); err != nil {
+			return nil, fmt.Errorf("write broker config %s: %w", brokerPath, err)
+		}
+		absBrokerPath, err := filepath.Abs(brokerPath)
+		if err != nil {
+			return nil, err
+		}
+
+		dependServices = append(dependServices, "tooldock-broker")
+		cf.Services["tooldock-broker"] = composeService{
+			Image:      s.Toolbus.Image,
+			Entrypoint: []string{"/bin/tool-broker", "--config", "/etc/tooldock/broker.json"},
+			Volumes: []any{
+				composeMount{Type: "bind", Source: "/var/run/docker.sock", Target: "/var/run/docker.sock"},
+				composeMount{Type: "volume", Source: busVolKey, Target: s.Toolbus.SocketDir},
+				composeMount{Type: "volume", Source: shimsVolKey, Target: s.Toolbus.ShimDir},
+				composeMount{Type: "bind", Source: absBrokerPath, Target: "/etc/tooldock/broker.json", ReadOnly: true},
+			},
+		}
+	}
+
 	sort.Slice(plannedCatalog.Tools, func(i, j int) bool {
 		return plannedCatalog.Tools[i].Name < plannedCatalog.Tools[j].Name
 	})
+
+	// Write a POSIX login-shell profile hook so `/bin/bash -lc` and `/bin/sh -lc`
+	// preserve ToolBus shims on PATH even after `/etc/profile` resets PATH.
+	profilePath := filepath.Join(opts.OutDir, "tooldock-profile.sh")
+	profileContent := fmt.Sprintf(`# Generated by tooldock render: preserve ToolBus shims in login shells (e.g. /bin/bash -lc)
+case ":$PATH:" in
+  *:%q:*) ;;
+  *) export PATH=%q":$PATH" ;;
+esac
+export TOOLBUS_SOCKET_DIR=%q
+`, s.Toolbus.ShimDir, s.Toolbus.ShimDir, s.Toolbus.SocketDir)
+	if err := toolbus.AtomicWriteFile(profilePath, []byte(profileContent), 0o644); err != nil {
+		return nil, fmt.Errorf("write profile hook %s: %w", profilePath, err)
+	}
+	absProfilePath, err := filepath.Abs(profilePath)
+	if err != nil {
+		return nil, err
+	}
 
 	// Optionally include a blackbox Harness service for local testing or integrated compose.
 	if s.Harness != nil && !opts.NoHarness {
@@ -263,6 +423,7 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			workspaceMount,
 			composeMount{Type: "volume", Source: busVolKey, Target: s.Toolbus.SocketDir},
 			composeMount{Type: "volume", Source: shimsVolKey, Target: s.Toolbus.ShimDir, ReadOnly: true},
+			composeMount{Type: "bind", Source: absProfilePath, Target: "/etc/profile.d/tooldock.sh", ReadOnly: true},
 		}
 		for _, extra := range s.Harness.ExtraVolumes {
 			hMounts = append(hMounts, extra)
@@ -276,8 +437,9 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			Environment: hEnv,
 			Volumes:     hMounts,
 			NetworkMode: s.Harness.NetworkMode,
+			ExtraHosts:  s.Harness.ExtraHosts,
 			Ports:       s.Harness.Ports,
-			DependsOn:   podServiceNames,
+			DependsOn:   dependServices,
 		}
 	}
 
@@ -301,7 +463,7 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 	}
 
 	snippetPath := filepath.Join(opts.OutDir, "harness-attach.snippet.yml")
-	snippet := renderAttachSnippet(s)
+	snippet := renderAttachSnippet(s, absProfilePath)
 	if err := toolbus.AtomicWriteFile(snippetPath, []byte(snippet), 0o644); err != nil {
 		return nil, fmt.Errorf("write attach snippet: %w", err)
 	}
@@ -310,11 +472,13 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		ComposePath:  composePath,
 		CatalogPath:  catalogPath,
 		SnippetPath:  snippetPath,
-		RenderedPods: selectedPods,
+		ProfilePath:  profilePath,
+		BrokerPath:   brokerPath,
+		RenderedPods: staticPods,
 	}, nil
 }
 
-func renderAttachSnippet(s *spec.Stack) string {
+func renderAttachSnippet(s *spec.Stack, absProfilePath string) string {
 	wsLine := fmt.Sprintf("      - %s-workspace:%s", s.Project, s.Workspace.MountPath)
 	wsVolBlock := fmt.Sprintf("  %s-workspace:\n    external: true\n", s.Project)
 	if s.Workspace.HostPath != "" {
@@ -332,6 +496,7 @@ services:
 %s
       - %s-toolbus-bus:%s
       - %s-toolbus-shims:%s:ro
+      - %s:/etc/profile.d/tooldock.sh:ro
 
 volumes:
 %s  %s-toolbus-bus:
@@ -345,19 +510,32 @@ volumes:
 		wsLine,
 		s.Project, s.Toolbus.SocketDir,
 		s.Project, s.Toolbus.ShimDir,
+		absProfilePath,
 		wsVolBlock,
 		s.Project,
 		s.Project,
 	)
 }
 
-func selectPods(s *spec.Stack, filter []string) ([]string, error) {
+func allSortedPods(s *spec.Stack) []string {
+	out := make([]string, 0, len(s.Pods))
+	for id := range s.Pods {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func selectStaticPods(s *spec.Stack, filter []string) ([]string, error) {
 	if len(filter) == 0 {
-		out := make([]string, 0, len(s.Pods))
-		for id := range s.Pods {
+		var out []string
+		for _, id := range allSortedPods(s) {
+			pod := s.Pods[id]
+			if pod.Autostart != nil && !*pod.Autostart {
+				continue
+			}
 			out = append(out, id)
 		}
-		sort.Strings(out)
 		return out, nil
 	}
 	seen := make(map[string]bool)
@@ -368,6 +546,9 @@ func selectPods(s *spec.Stack, filter []string) ([]string, error) {
 			if id == "" || seen[id] {
 				continue
 			}
+			if id == "none" {
+				return nil, nil
+			}
 			if _, ok := s.Pods[id]; !ok {
 				return nil, fmt.Errorf("unknown pod %q in --pods filter", id)
 			}
@@ -377,6 +558,67 @@ func selectPods(s *spec.Stack, filter []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func parseByteSize(raw string) (int64, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, nil
+	}
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "gb"):
+		mult = 1024 * 1024 * 1024
+		s = strings.TrimSuffix(s, "gb")
+	case strings.HasSuffix(s, "g"):
+		mult = 1024 * 1024 * 1024
+		s = strings.TrimSuffix(s, "g")
+	case strings.HasSuffix(s, "mb"):
+		mult = 1024 * 1024
+		s = strings.TrimSuffix(s, "mb")
+	case strings.HasSuffix(s, "m"):
+		mult = 1024 * 1024
+		s = strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "kb"):
+		mult = 1024
+		s = strings.TrimSuffix(s, "kb")
+	case strings.HasSuffix(s, "k"):
+		mult = 1024
+		s = strings.TrimSuffix(s, "k")
+	case strings.HasSuffix(s, "b"):
+		s = strings.TrimSuffix(s, "b")
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid byte size %q", raw)
+	}
+	return n * mult, nil
+}
+
+func parseExtraVolume(specStr, specDir string) (protocol.BrokerMountSpec, error) {
+	parts := strings.Split(specStr, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return protocol.BrokerMountSpec{}, fmt.Errorf("expected src:dst[:ro]")
+	}
+	src, dst := parts[0], parts[1]
+	ro := len(parts) == 3 && strings.Contains(parts[2], "ro")
+	mountType := "volume"
+	if strings.HasPrefix(src, "/") || strings.HasPrefix(src, ".") {
+		mountType = "bind"
+		if !filepath.IsAbs(src) {
+			abs, err := filepath.Abs(filepath.Join(specDir, src))
+			if err != nil {
+				return protocol.BrokerMountSpec{}, err
+			}
+			src = abs
+		}
+	}
+	return protocol.BrokerMountSpec{
+		Type:     mountType,
+		Source:   src,
+		Target:   dst,
+		ReadOnly: ro,
+	}, nil
 }
 
 func hasEnvOps(ops protocol.EnvOps) bool {

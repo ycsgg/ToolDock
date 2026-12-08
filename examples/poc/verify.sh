@@ -78,7 +78,9 @@ if [ "$ready" != "1" ]; then
 fi
 pass "All 4 pods registered on ToolBus"
 
-echo "==> 4. Verify live discovery (toolrun --list & /run/toolbus/catalog.json)"
+echo "==> 4. Verify live discovery & login-shell PATH persistence (/etc/profile.d/tooldock.sh)"
+login_which="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'command -v toolrun')"
+assert_eq "$login_which" "/opt/tool-shims/bin/toolrun" "Login shell (sh -lc) preserves /opt/tool-shims/bin on PATH"
 list_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness toolrun --list)"
 assert_contains "$list_out" "alpha-transform" "toolrun --list shows alpha-transform"
 assert_contains "$list_out" "x86-uname"       "toolrun --list shows x86-uname"
@@ -153,7 +155,50 @@ echo "==> 14. Verify explicit toolrun fallback for unexported command"
 raw_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness toolrun alpha echo raw-ok)"
 assert_eq "$raw_out" "raw-ok" "Explicit toolrun <pod> <cmd> executes arbitrary command in pod"
 
-echo "==> 15. Verify live hot-unplug & hot-replug (shim + catalog auto-sync)"
+echo "==> 15. Verify interactive TTY mode (PTY allocation, window size, interactive I/O)"
+tty_out="$(python3 - "$COMPOSE_FILE" << 'PYEOF'
+import fcntl, os, pty, select, struct, sys, termios, time
+
+compose_file = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("docker", [
+        "docker", "compose", "-f", compose_file, "exec", "-t", "harness",
+        "toolrun", "alpha", "sh", "-c",
+        'printf "TTY=%s SIZE=%s\n" "$(tty)" "$(stty size)"; read -r line; printf "ECHO=%s\n" "$line"'
+    ])
+
+# Set distinctive PTY size (33 rows x 111 cols) before command reads it
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 111, 0, 0))
+buf = b""
+sent = False
+deadline = time.time() + 15
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+        except OSError:
+            break
+    if not sent and b"SIZE=" in buf:
+        os.write(fd, b"interactive-hello\n")
+        sent = True
+    if b"ECHO=interactive-hello" in buf:
+        break
+_, status = os.waitpid(pid, 0)
+os.close(fd)
+print(buf.decode("utf-8", errors="replace"))
+sys.exit(os.waitstatus_to_exitcode(status))
+PYEOF
+)"
+assert_contains "$tty_out" "TTY=/dev/pts/"         "Interactive TTY allocates real remote PTY in pod-alpha"
+assert_contains "$tty_out" "SIZE=33 111"           "Interactive TTY propagates exact window size (33x111)"
+assert_contains "$tty_out" "ECHO=interactive-hello" "Interactive TTY round-trips stdin/stdout cleanly"
+
+echo "==> 16. Verify live hot-unplug & hot-replug (shim + catalog auto-sync)"
 docker compose -f "$COMPOSE_FILE" stop pod-beta >/dev/null
 sleep 1
 if docker compose -f "$COMPOSE_FILE" exec -T harness test -e /opt/tool-shims/bin/beta-wrap; then
@@ -176,4 +221,4 @@ replug_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -c 'printf "b
 assert_eq "$replug_out" "<B2>back</B2>" "Restarting pod-beta restored beta-wrap shim and execution"
 
 echo ""
-echo "ALL 15 POC CHECKS PASSED!"
+echo "ALL 16 POC CHECKS PASSED!"

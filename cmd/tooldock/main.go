@@ -117,8 +117,9 @@ func cmdRender(args []string) error {
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	file := fs.String("f", "tooldock.yaml", "path to tooldock.yaml")
 	outDir := fs.String("o", ".tooldock", "output directory for generated compose & configs")
-	pods := fs.String("pods", "", "comma-separated subset of pods to assemble (default: all)")
+	pods := fs.String("pods", "", "comma-separated subset of pods to start statically (use 'none' for 0 static pods)")
 	noHarness := fs.Bool("no-harness", false, "omit harness service even if defined in spec")
+	withBroker := fs.Bool("with-broker", false, "enable tooldock-broker sidecar for self-service on-demand mounting")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -134,19 +135,24 @@ func cmdRender(args []string) error {
 	}
 
 	res, err := render.Render(s, render.Options{
-		SpecDir:   filepath.Dir(*file),
-		OutDir:    *outDir,
-		PodFilter: filter,
-		NoHarness: *noHarness,
+		SpecDir:    filepath.Dir(*file),
+		OutDir:     *outDir,
+		PodFilter:  filter,
+		NoHarness:  *noHarness,
+		WithBroker: *withBroker,
 	})
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("Rendered %d pod(s): %s\n", len(res.RenderedPods), strings.Join(res.RenderedPods, ", "))
+	fmt.Printf("Rendered %d static pod(s): %s\n", len(res.RenderedPods), strings.Join(res.RenderedPods, ", "))
 	fmt.Printf("  compose : %s\n", res.ComposePath)
 	fmt.Printf("  catalog : %s\n", res.CatalogPath)
+	fmt.Printf("  profile : %s\n", res.ProfilePath)
 	fmt.Printf("  attach  : %s\n", res.SnippetPath)
+	if res.BrokerPath != "" {
+		fmt.Printf("  broker  : %s\n", res.BrokerPath)
+	}
 	return nil
 }
 
@@ -156,6 +162,6 @@ func printUsage() {
 Usage:
   tooldock validate -f <tooldock.yaml>
   tooldock graph    -f <tooldock.yaml>
-  tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2] [--no-harness]
+  tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--no-harness]
 `)
 }

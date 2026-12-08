@@ -4,6 +4,8 @@
 *.generated.yml
 .tooldock/
 examples/poc/generated/
+examples/poc/generated-broker/
 examples/poc/workspace/
 examples/real-tools/generated/
+examples/real-tools/generated-broker/
 examples/real-tools/workspace/

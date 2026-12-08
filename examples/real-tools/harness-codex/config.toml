@@ -1,0 +1,10 @@
+model = "your-model-id"
+model_provider = "local_gateway"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[model_providers.local_gateway]
+name = "Local Gateway"
+base_url = "http://host.docker.internal:8000/v1"
+env_key = "CODEX_API_KEY"
+wire_api = "responses"

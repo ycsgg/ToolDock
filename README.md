@@ -1,50 +1,319 @@
-# ToolDock
+# ToolDock — AI Agent Operational Guide
 
-面向任意 Agent Harness（开源或闭源黑盒）的**纯 Go 组合式 Docker 工具层组装引擎与运行时总线**。
+ToolDock is a **tool-agnostic Docker 28+ composition engine and runtime bus** written in pure Go.
+Its sole responsibility is to **assemble tools from declarative YAML + OCI images** and **expose them transparently to any Agent/Harness container** (open-source or closed-source blackbox) without modifying either the Harness image or the Tool images.
 
-ToolDock **不内置具体工具**，只负责两件事：
-1. **声明式 DAG 组装（`tooldock`）**：读取配置文件（`tooldock.yaml`），按 DAG 拓扑解析只读 OCI 镜像层（`layers`）与执行容器（`pods`），生成 `docker-compose.generated.yml`、各 Pod 运行配置以及面向 LLM 网关的工具目录（`catalog.json`）。
-2. **零侵入透明调用总线（`toolbus`）**：通过极简静态 Go 镜像 `tooldock/toolbus`（`tool-agent` + `tool-shim` / `toolrun`），以 Docker 28+ `type: image` 只读卷方式注入任意未修改的上游镜像，让只具备基础 Shell 能力的黑盒 Harness 透明调用跨容器、跨架构、有状态或独立权限的工具。
+> **Core Invariant**: ToolDock does NOT bundle concrete tools. Concrete tools are supplied via OCI images (`layers` / `pods`) and wired together by `tooldock.yaml`.
 
-## 核心特性
+---
 
-- **零侵入 Harness**：黑盒容器只需挂载共享卷（`/workspace`、`/run/toolbus`、`/opt/tool-shims/bin:ro`）并把 `/opt/tool-shims/bin` 加入 `PATH`，无需 MCP 或任何插件 SDK。
-- **零侵入 Tool Image**：任何标准镜像（`alpine`、`debian`、业务工具镜像）无需修改 Dockerfile 即可作为 Pod 接入，由 ToolDock 通过只读镜像卷注入静态 `tool-agent`。
-- **Docker 28+ 原生 DAG 层共享**：利用 OCI Image Volume（`type: image, read_only: true`）实现菱形 DAG 依赖共享与拓扑顺序环境变量合并（`set` / `prepend` / `append`）。
-- **高性能跨容器执行**：基于 Unix Domain Socket + `SCM_RIGHTS` 零拷贝 fd 传递（管道/重定向）与远程 PTY 代理（交互式终端、信号、`SIGWINCH`），支持跨 Pod 互调与 `TOOLBUS_CHAIN` 防环。
-- **热插拔与网关发现**：Pod 启动/停止时自动维护 `/run/toolbus/registry/<pod>.json`、`/opt/tool-shims/bin` 软链与实时 `/run/toolbus/catalog.json`，供外部 LLM 网关动态注入工具提示词。
+## 1. Mental Model (Read This First)
 
-## 环境要求
+ToolDock has exactly **3 primitives**:
 
-- Docker Engine `>= 28.0`（启用 `io.containerd.snapshotter.v1`）
-- Docker Compose `>= 2.32`（支持 `volumes: type: image`）
-- 宿主机无需安装 Go（全部二进制通过 Docker 多阶段构建产出）
+1. **`tooldock/toolbus:local` (L0 Runtime Bus, owned by ToolDock)**
+   - A tiny `FROM scratch` OCI image containing statically compiled `linux/arm64` and `linux/amd64` binaries: `tool-agent` and `tool-shim`.
+   - Mounted read-only at `/opt/tooldock` into every Tool Pod via Docker 28+ `type: image`.
+   - **Zero intrusion**: Any unmodified upstream image (`alpine`, `debian`, `ubuntu`, custom tool image) becomes a ToolDock Pod when `tooldock render` overrides its `entrypoint` to `/opt/tooldock/arch/<pod-arch>/tool-agent`.
+2. **`layers` (L1/L2 Read-Only OCI Image Volumes, DAG)**
+   - Pure read-only directory trees (`FROM scratch`) mounted via Docker 28+ `type: image, read_only: true`.
+   - Connected by `requires: [other-layer]` to form a **DAG** (supports diamond sharing across Pods with single disk/page-cache copy).
+   - Declares generic environment mutations (`set`, `prepend`, `append`) applied in topological order on top of the Pod's native runtime environment (never clobbering the base image's `PATH`).
+3. **`pods` (L3 Execution Containers, Isolation Boundaries)**
+   - Containers split by **isolation boundary** — NOT one container per tool:
+     - Architecture (`linux/amd64` vs `linux/arm64`)
+     - Linux capabilities (`SYS_PTRACE`, `NET_RAW`, `NET_ADMIN`)
+     - Incompatible ABI / OS ecosystem (e.g., glibc vs musl, incompatible native libs)
+     - Stateful background processes (`daemons` supervised by `tool-agent`)
+   - Exposes commands onto `/opt/tool-shims/bin` (transparent CLI symlinks) and `/run/toolbus/catalog.json` (live JSON catalog).
 
-## 目录结构
+### Runtime Execution Path
+
+```text
+Blackbox Harness (PATH=/opt/tool-shims/bin:$PATH)
+   │  runs `<tool> args...` or `toolrun <pod> <cmd> args...`
+   ▼
+tool-shim (static binary in shared read-only shim volume)
+   │  looks up /run/toolbus/registry/<pod>.json
+   │  connects to /run/toolbus/<pod>.sock (Unix Domain Socket)
+   │  - Pipes/files : SCM_RIGHTS passes stdin/stdout/stderr fds (zero-copy)
+   │  - TTY mode    : remote Pod allocates PTY, passes PTY master fd back via SCM_RIGHTS
+   │  - Control     : JSON frames for signals (SIGINT/SIGTERM), SIGWINCH, exit code
+   ▼
+tool-agent (injected into Pod via /opt/tooldock, init: true)
+   └─ executes command inside Pod with merged DAG env, identical /workspace cwd,
+      allowlisted Harness env (secrets stripped), and TOOLBUS_CHAIN loop protection
+```
+
+---
+
+## 2. Prerequisites & Build Commands
+
+- **Docker Engine `>= 28.0`** with containerd image store (`io.containerd.snapshotter.v1`) enabled.
+- **Docker Compose `>= 2.32`** (`volumes: type: image` support).
+
+```bash
+# Build ToolBus multi-arch static image (tooldock/toolbus:local) and host CLI (./bin/tooldock)
+make build
+
+# CLI subcommands
+./bin/tooldock validate -f <stack.yaml>
+./bin/tooldock graph    -f <stack.yaml>
+./bin/tooldock render   -f <stack.yaml> -o <out-dir> [--pods podA,podB] [--no-harness]
+```
+
+`tooldock render` produces 5 artifacts in `<out-dir>`:
+- `docker-compose.generated.yml` — ready for `docker compose -f ... up -d`
+- `configs/<pod>.json` — immutable per-Pod runtime config mounted at `/etc/tooldock/pod.json:ro`
+- `catalog.json` — static planned tool catalog
+- `tooldock-profile.sh` — login-shell hook mounted at `/etc/profile.d/tooldock.sh:ro` so `/bin/bash -lc` / `/bin/sh -lc` never strips `/opt/tool-shims/bin` from `PATH`
+- `harness-attach.snippet.yml` — copy-paste Compose snippet for attaching an external blackbox Harness
+
+---
+
+## 3. Playbook A: How to Assemble New Tools
+
+### Step 1: Decide `layer` vs `pod`
+
+Use a small number of base/isolated **Pods** and compose most tools/runtimes/datasets onto them as **Layers**. Do **not** force OS-coupled tools into Layers, and do **not** create one Pod per lightweight CLI.
+
+| Workload Type | Best Fit | Why |
+| --- | --- | --- |
+| Static Go/Rust binaries, pure scripts, JVM jars (`jadx`, `apktool`), Python `site-packages`, shared runtimes (`rt-python`, `rt-jdk`), large read-only datasets/wordlists | **`layer`** (`FROM scratch` OCI volume) | Zero rebuild to recombine; mount multiple layers onto a single unmodified base Pod (e.g., `debian:bookworm-slim`); shared page cache across Pods |
+| Heavy `apt`/`apk` desktop/math suites (`Chromium`, `SageMath`), different CPU arch (`linux/amd64` on ARM64), special kernel caps (`SYS_PTRACE`, `NET_RAW`), or stateful `daemons` | **`pod`** (dedicated container) | Clean isolation boundary without fighting system `.so` trees |
+
+> **ABI / libc rule**: Any `layer` containing dynamically linked binaries or `.so` extensions must match its target Pod's CPU architecture and libc (`glibc` vs `musl`). Standardizing general-purpose Pods on one base distro (e.g., `debian:bookworm-slim`) maximizes Layer reuse. Pure static binaries, scripts, and data layers work across any distro.
+
+### Step 2: Build a Read-Only `layer` Image (when reusable)
+
+Package only the self-contained directory tree into `FROM scratch`. Do NOT bake absolute mount paths inside the image; `mount_target` in `tooldock.yaml` controls where it appears.
+
+```dockerfile
+# Example: reusable package layer
+FROM python:3.12-slim-bookworm AS builder
+RUN pip install --no-cache-dir --prefer-binary --target /out/site-packages mypkg
+
+FROM scratch
+COPY --from=builder /out/ /
+```
+
+Build with:
+```bash
+docker buildx build -t myorg/pkg-mypkg:local --load ./layers/pkg-mypkg
+```
+
+### Step 3: Build a `pod` Image (only if stock `alpine`/`debian` isn't enough)
+
+Build a normal container image. **Do NOT install `tool-agent`, `tool-shim`, or any ToolDock SDK inside it.**
+
+```dockerfile
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends mytool && rm -rf /var/lib/apt/lists/*
+```
+
+### Step 4: Wire Them Together in `tooldock.yaml`
+
+```yaml
+version: 1
+project: my-stack
+
+workspace:
+  host_path: ./workspace          # optional; omit to use named volume <project>-workspace
+  mount_path: /workspace          # MUST match Harness working directory path
+
+toolbus:
+  image: tooldock/toolbus:local
+  socket_dir: /run/toolbus
+  shim_dir: /opt/tool-shims/bin
+  conflict_policy: error          # error (fail fast) | first
+  max_hops: 8                     # max cross-pod call depth
+  forward_env:                    # optional extra allowlist patterns (secrets are stripped by default)
+    - MY_APP_*
+
+layers:
+  rt-example:
+    image: myorg/rt-example:local
+    mount_target: /opt/rt/example
+    env:
+      set:
+        EXAMPLE_HOME: /opt/rt/example
+      prepend:
+        PATH: /opt/rt/example/bin
+        LD_LIBRARY_PATH: /opt/rt/example/lib
+
+  pkg-foo:
+    image: myorg/pkg-foo:local
+    mount_target: /opt/pkgs/foo
+    requires: [rt-example]        # DAG edge: auto-mounts rt-example first
+    env:
+      prepend:
+        PATH: /opt/pkgs/foo/bin
+        PYTHONPATH: /opt/pkgs/foo/site-packages
+
+pods:
+  worker:
+    image: debian:bookworm-slim   # unmodified stock image!
+    requires: [pkg-foo]           # transitively resolves [rt-example, pkg-foo]
+    exports:
+      - name: foo                 # becomes /opt/tool-shims/bin/foo
+        bin: /opt/pkgs/foo/bin/foo
+        prepend_args: []          # optional fixed leading args
+        env: {}                   # optional command-specific env
+        summary: "Short description shown by toolrun --list / catalog.json"
+
+  stateful:
+    image: myorg/pod-daemon:local
+    shm_size: 1gb
+    daemons:
+      - name: bg-service
+        cmd: ["/usr/bin/my-daemon", "--port", "9222"]
+        restart: on-failure       # never | on-failure | always
+        ready_cmd: ["curl", "-sf", "http://127.0.0.1:9222/health"]
+        ready_timeout_sec: 20     # pod registers on ToolBus only after ready_cmd exits 0
+    exports:
+      - name: bg-cli
+        bin: /usr/bin/my-cli
+        summary: "CLI interacting with the persistent bg-service daemon"
+```
+
+### Step 5: Render & Start (Full or On-Demand Subset)
+
+```bash
+# Render all pods (without a built-in harness service if attaching an external Harness)
+./bin/tooldock render -f tooldock.yaml -o .tooldock --no-harness
+
+# Or assemble only a subset of pods on demand (DAG layers auto-pruned)
+./bin/tooldock render -f tooldock.yaml -o .tooldock --pods worker,stateful --no-harness
+
+# Launch the tool stack
+docker compose -f .tooldock/docker-compose.generated.yml up -d
+```
+
+---
+
+## 4. Playbook B: How to Mount Assembled Tools into ANY Agent / Harness Container
+
+Any existing Harness container (e.g., `codex`, `claude-code`, or any custom/closed-source agent container) can consume a running ToolDock stack with **zero code changes** by attaching **3 mounts + 2 env vars**.
+
+### Required Contract
+
+1. **Workspace mount**: Same absolute path as `workspace.mount_path` (e.g., `/workspace`) so `cwd` and relative/absolute file paths match 1:1 across Harness and all Pods.
+2. **Bus volume (`rw`)**: `<project>-toolbus-bus:/run/toolbus` (Unix sockets + live registry + `catalog.json`).
+3. **Shims volume (`ro`)**: `<project>-toolbus-shims:/opt/tool-shims/bin:ro` (static `tool-shim` binary + `toolrun` + exported command symlinks).
+4. **Login-shell `PATH` protection (`ro`, strongly recommended)**: `<out-dir>/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro` so harnesses that execute commands via login shells (`/bin/bash -lc`, `/bin/sh -lc`, e.g., Codex CLI) do not lose `/opt/tool-shims/bin` when `/etc/profile` resets `PATH`.
+5. **Environment**:
+   - `PATH=/opt/tool-shims/bin:$PATH`
+   - `TOOLBUS_SOCKET_DIR=/run/toolbus`
+
+### Option 1: Attach via External `docker-compose.yml` (Recommended)
+
+`tooldock render` automatically generates `<out-dir>/harness-attach.snippet.yml` with the exact volume names for your project:
+
+```yaml
+services:
+  my-agent-harness:
+    image: your-blackbox-harness:latest
+    working_dir: /workspace
+    environment:
+      - TOOLBUS_SOCKET_DIR=/run/toolbus
+      - PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - ./workspace:/workspace                        # or <project>-workspace:/workspace
+      - my-stack-toolbus-bus:/run/toolbus
+      - my-stack-toolbus-shims:/opt/tool-shims/bin:ro
+      - ./.tooldock/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro
+
+volumes:
+  my-stack-toolbus-bus:
+    external: true
+  my-stack-toolbus-shims:
+    external: true
+```
+
+### Option 2: Attach via `docker run`
+
+```bash
+docker run --rm -it \
+  -w /workspace \
+  -e TOOLBUS_SOCKET_DIR=/run/toolbus \
+  -e PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -v "$(pwd)/workspace:/workspace" \
+  -v my-stack-toolbus-bus:/run/toolbus \
+  -v my-stack-toolbus-shims:/opt/tool-shims/bin:ro \
+  -v "$(pwd)/.tooldock/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro" \
+  your-blackbox-harness:latest
+```
+
+### Option 3: Declare `harness:` Directly Inside `tooldock.yaml`
+
+If you want one unified Compose file (for CI, testing, or standalone runs), add a `harness:` block to `tooldock.yaml` (supports `image`, `platform`, `command`, `env`, `ports`, `extra_hosts`, `extra_volumes`, `network_mode`). See [examples/real-tools/tooldock.yaml](examples/real-tools/tooldock.yaml) for a working Codex CLI blackbox harness example.
+
+---
+
+## 5. Playbook C: Runtime Inspection, Hot-Plug & Self-Service Broker
+
+ToolDock keeps the mounted tool list automatically synchronized whenever Pods start or stop:
+
+- **CLI inspection inside the Harness**:
+  - `toolrun --list` — human-readable list of currently running Pods and exported commands
+  - `toolrun --catalog` — prints live JSON catalog (`pods[]` and `tools[]`) to stdout
+  - `toolrun <pod> <cmd> [args...]` — explicit pod-targeted execution (works for unexported commands or resolving naming collisions like multiple `python3` environments)
+- **Live catalog file**:
+  `/run/toolbus/catalog.json` on the bus volume is updated atomically whenever any Pod starts or stops, and `/opt/tool-shims/bin` symlinks are added/removed accordingly.
+- **Self-Service On-Demand Mounting (`tooldock-broker` Sidecar)**:
+  Enable via `toolbus.broker.enabled: true` in `tooldock.yaml` or `--with-broker` at render time (optionally set `autostart: false` on heavy Pods, or render with `--pods none` to start with 0 tool pods):
+  ```bash
+  ./bin/tooldock render -f tooldock.yaml -o .tooldock --with-broker --pods none
+  docker compose -f .tooldock/docker-compose.generated.yml up -d
+  ```
+  - Only the tiny `FROM scratch` `tooldock-broker` sidecar mounts `/var/run/docker.sock`; the Harness and all Tool Pods never see Docker socket.
+  - The broker enforces a strict whitelist from `tooldock.yaml` (agents cannot request arbitrary images, caps, or host mounts), labels every dynamic container (`tooldock.managed=true`, `tooldock.project=<project>`), and automatically tears them down on `docker compose down`.
+  - Commands exposed to the Harness (see [skills/tooldock/SKILL.md](skills/tooldock/SKILL.md) for an agent-ready skill doc):
+    - `tooldock-available [--json]` — inspect whitelisted Pods (`mounted` vs `available`) and their exported tools
+    - `tooldock-mount <pod> [pod2 ...]` — start whitelisted Pod(s) with full DAG layers and wait until ready on ToolBus
+    - `tooldock-unmount <pod> [pod2 ...]` — stop and remove broker-managed Pod(s) to free memory
+
+---
+
+## 6. Hard Rules & Common Pitfalls for AI Agents
+
+1. **NEVER mount `/var/run/docker.sock`** into the Harness or any Tool Pod. ToolBus operates purely over Unix Domain Sockets in `/run/toolbus`.
+2. **Never shadow system shell binaries** (`sh`, `bash`, `env`, `true`, `false`, `toolrun`, `tool-shim` are reserved). For multiple interpreters (e.g., multiple Python envs), export distinct names like `crypto-python`, `pwn-python`, or use `toolrun <pod> python3`.
+3. **Absolute workspace path MUST match**: If the Harness writes `/workspace/sub/a.bin` and runs `gdb a.bin` from `/workspace/sub`, the Pod must have the exact same `/workspace` mount point.
+4. **Architecture alignment**:
+   - `toolbus.harness_arch` defaults to the host/Harness architecture and selects which `tool-shim` binary is placed in `/opt/tool-shims/bin`.
+   - Each Pod's `platform` selects the matching `tool-agent` binary automatically from `/opt/tooldock/arch/<platform>/tool-agent`.
+   - If a `layer` contains native compiled `.so`/binaries (e.g. Python C extensions), its build architecture must match the Pod that mounts it.
+5. **Secrets stay in the Harness**: `tool-shim` only forwards safe allowlisted env vars (`TERM`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `HTTP(S)_PROXY`, `NO_PROXY`, `TOOLBUS_*`, plus `toolbus.forward_env`). API keys like `OPENAI_API_KEY` or `CODEX_API_KEY` are never leaked into Tool Pods.
+6. **Cross-Pod Mesh & Loop Safety**: Pods can call tools in other Pods transparently (even across `arm64` ↔ `amd64`). `TOOLBUS_CHAIN` tracks the call chain and aborts cycles or depth `> max_hops` with exit code `125`.
+7. **Network isolation note**: If a Pod needs to talk to another Pod by service name (`pod-<id>`), both must share the Compose network; if a container needs to reach a host-side service, add `extra_hosts: ["host.docker.internal:host-gateway"]`.
+
+---
+
+## 7. Repository Layout & Reference Examples
 
 ```text
 ToolDock/
   cmd/
-    tooldock/           # 组装器 CLI（validate / graph / render）
-    tool-agent/         # 注入 Pod 的运行代理（Daemon 托管 / 注册 / UDS 执行器）
-    tool-shim/          # 透明 CLI Shim 与 toolrun 入口（静态编译，零 libc 依赖）
+    tooldock/              # Assembler CLI (validate / graph / render)
+    tool-agent/            # Pod runtime daemon & UDS exec server
+    tool-shim/             # Static CLI shim & toolrun client
   internal/
-    spec/               # tooldock.yaml 模型、校验、DAG 拓扑排序与环境变量合并
-    render/             # Compose / Pod 配置 / Gateway Catalog 渲染器
-    protocol/           # ToolBus 通信协议与注册表数据结构
-    toolbus/            # Unix Socket + SCM_RIGHTS / PTY / flock 工具库
-  docs/architecture.md  # 通用分层架构与运行时契约
-  spec/                 # 配置规范与声明样例
-  examples/poc/         # 零业务工具依赖的端到端能力验证 PoC
-  Dockerfile            # 构建 tooldock/toolbus 镜像与本机 tooldock CLI
+    spec/                  # YAML schema, validation, DAG topo-sort & cycle detection
+    render/                # Compose, Pod config, catalog & attach-snippet generator
+    protocol/              # Wire protocol & registry schemas
+    toolbus/               # SCM_RIGHTS fd-passing, env ops, flock registry sync
+  docs/architecture.md     # Detailed architecture & runtime contracts
+  spec/schema.md           # Full tooldock.yaml schema reference
+  examples/
+    poc/                   # Fast zero-tool 16-check verification suite (make poc)
+    real-tools/            # Real-world 10-tool stack + Codex blackbox harness test
 ```
 
-## 快速体验 PoC
-
+Quick verification commands:
 ```bash
-# 1. 构建 ToolBus 镜像与本机 tooldock CLI
-make build
-
-# 2. 运行端到端 PoC（构建极简 DAG Layer -> 渲染 Compose -> 拉起 Pod 与黑盒 Harness -> 全自动验收）
-make poc
+make build                          # Build toolbus image + ./bin/tooldock
+make poc                            # Run 16-check fast PoC (including interactive TTY)
+./examples/real-tools/build.sh      # Build real-tool example layers, pods, and Codex harness
+./examples/real-tools/verify.sh     # Run real-tools + interactive gdb + blackbox Codex test
 ```
