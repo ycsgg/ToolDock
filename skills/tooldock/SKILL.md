@@ -31,6 +31,9 @@ Your container runs with ToolDock attached. External tools live in isolated Tool
    <tool-command> [args...]
    # Or explicitly target a specific pod (also works for unexported commands):
    toolrun <pod> <command> [args...]
+   # Bound potentially hanging commands with an explicit timeout (kills remote process group, returns exit 124):
+   toolrun --timeout 30s <pod> <command> [args...]
+   TOOLBUS_EXEC_TIMEOUT=30 <tool-command> [args...]
    ```
 5. **Unmount only when truly finished with heavy pods** (e.g., `browser`, `ml`, `sage`) or when `tooldock-mount` reports `max_active_pods` reached:
    ```bash

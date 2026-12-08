@@ -3,6 +3,7 @@ package toolbus
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,19 @@ import (
 
 	"github.com/tooldock/tooldock/internal/protocol"
 )
+
+// IsSocketAlive checks whether a Unix domain socket is actively accepting connections.
+func IsSocketAlive(socketPath string) bool {
+	if socketPath == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", socketPath, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
 
 // ReservedCommands cannot be shadowed by exported pod commands.
 var ReservedCommands = map[string]bool{
@@ -211,11 +225,16 @@ func SyncShimsDir(shimDir, shimSourceBin string, routes map[string]string) error
 		desired[cmd] = true
 	}
 
-	// Ensure toolrun and command symlinks point to tool-shim.
+	// Ensure toolrun and command symlinks point to tool-shim in deterministic sorted order.
+	names := make([]string, 0, len(desired))
 	for name := range desired {
 		if name == "tool-shim" {
 			continue
 		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		linkPath := filepath.Join(shimDir, name)
 		cur, err := os.Readlink(linkPath)
 		if err == nil && cur == "tool-shim" {

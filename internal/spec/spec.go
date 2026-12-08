@@ -27,6 +27,8 @@ type Stack struct {
 type WorkspaceSpec struct {
 	HostPath  string `yaml:"host_path,omitempty"`
 	MountPath string `yaml:"mount_path,omitempty"`
+	UID       *int   `yaml:"uid,omitempty"`
+	GID       *int   `yaml:"gid,omitempty"`
 }
 
 type BrokerSpec struct {
@@ -45,6 +47,7 @@ type ToolbusSpec struct {
 	HarnessArch    string      `yaml:"harness_arch,omitempty"`
 	ConflictPolicy string      `yaml:"conflict_policy,omitempty"` // error | first
 	MaxHops        int         `yaml:"max_hops,omitempty"`
+	ExecTimeoutSec int         `yaml:"exec_timeout_sec,omitempty"`
 	ForwardEnv     []string    `yaml:"forward_env,omitempty"`
 	Broker         *BrokerSpec `yaml:"broker,omitempty"`
 }
@@ -63,21 +66,25 @@ type PodSpec struct {
 	Autostart      *bool                 `yaml:"autostart,omitempty"`
 	Lazy           *bool                 `yaml:"lazy,omitempty"`
 	IdleTimeoutSec int                   `yaml:"idle_timeout_sec,omitempty"`
+	ExecTimeoutSec int                   `yaml:"exec_timeout_sec,omitempty"`
+	UID            *int                  `yaml:"uid,omitempty"`
+	GID            *int                  `yaml:"gid,omitempty"`
 	Requires       []string              `yaml:"requires,omitempty"`
-	CapAdd       []string              `yaml:"cap_add,omitempty"`
-	SecurityOpt  []string              `yaml:"security_opt,omitempty"`
-	ShmSize      string                `yaml:"shm_size,omitempty"`
-	NetworkMode  string                `yaml:"network_mode,omitempty"`
-	ExtraHosts   []string              `yaml:"extra_hosts,omitempty"`
-	ExtraVolumes []string              `yaml:"extra_volumes,omitempty"`
-	Env          protocol.EnvOps       `yaml:"env,omitempty"`
-	Daemons      []protocol.DaemonSpec `yaml:"daemons,omitempty"`
-	Exports      []protocol.ExportSpec `yaml:"exports,omitempty"`
+	CapAdd         []string              `yaml:"cap_add,omitempty"`
+	SecurityOpt    []string              `yaml:"security_opt,omitempty"`
+	ShmSize        string                `yaml:"shm_size,omitempty"`
+	NetworkMode    string                `yaml:"network_mode,omitempty"`
+	ExtraHosts     []string              `yaml:"extra_hosts,omitempty"`
+	ExtraVolumes   []string              `yaml:"extra_volumes,omitempty"`
+	Env            protocol.EnvOps       `yaml:"env,omitempty"`
+	Daemons        []protocol.DaemonSpec `yaml:"daemons,omitempty"`
+	Exports        []protocol.ExportSpec `yaml:"exports,omitempty"`
 }
 
 type HarnessSpec struct {
 	Image        string            `yaml:"image"`
 	Platform     string            `yaml:"platform,omitempty"`
+	User         string            `yaml:"user,omitempty"`
 	Command      []string          `yaml:"command,omitempty"`
 	Env          map[string]string `yaml:"env,omitempty"`
 	ExtraVolumes []string          `yaml:"extra_volumes,omitempty"`

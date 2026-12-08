@@ -158,7 +158,18 @@ func (a *agent) run() error {
 	}
 	_ = os.Chmod(a.cfg.SocketDir, 0o777)
 
+	// If configured to run child commands as a non-root UID/GID and workspace is root-owned
+	// (e.g. a freshly created Docker named volume), chown the workspace root so tools can write to it.
+	if cred := a.childCredential(); cred != nil {
+		if info, err := os.Stat(a.cfg.WorkspacePath); err == nil && info.IsDir() {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
+				_ = os.Chown(a.cfg.WorkspacePath, int(cred.Uid), int(cred.Gid))
+			}
+		}
+	}
+
 	// Start supervised daemons before advertising tools on the bus.
+	defer a.cancel()
 	if err := a.startDaemons(); err != nil {
 		return fmt.Errorf("start daemons: %w", err)
 	}
@@ -192,6 +203,7 @@ func (a *agent) run() error {
 		log.Printf("tool-agent[%s]: received %s, shutting down", a.cfg.Pod, sig)
 		a.cancel()
 		_ = ln.Close()
+		a.terminateActiveProcs(syscall.SIGTERM)
 	}()
 
 	for {
@@ -210,10 +222,10 @@ func (a *agent) run() error {
 		}(conn)
 	}
 
-	// Deregister immediately so Harness & Gateway see this pod go offline.
+	// Deregister immediately so Harness sees this pod go offline while in-flight procs wind down.
 	a.deregister()
 
-	// Wait briefly for in-flight execs & daemons to exit.
+	// Wait briefly for in-flight execs & daemons to exit gracefully, then SIGKILL stragglers.
 	done := make(chan struct{})
 	go func() {
 		a.wg.Wait()
@@ -221,10 +233,41 @@ func (a *agent) run() error {
 	}()
 	select {
 	case <-done:
-	case <-time.After(4 * time.Second):
-		log.Printf("tool-agent[%s]: shutdown wait timed out", a.cfg.Pod)
+	case <-time.After(3 * time.Second):
+		a.terminateActiveProcs(syscall.SIGKILL)
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			log.Printf("tool-agent[%s]: shutdown wait timed out", a.cfg.Pod)
+		}
 	}
+	// Remove activity file once more after all handlers have exited to guarantee no stale file remains.
+	_ = os.Remove(a.activityPath)
 	return nil
+}
+
+func (a *agent) trackProc(pid int) {
+	a.mu.Lock()
+	a.activeProcs[pid] = struct{}{}
+	a.mu.Unlock()
+}
+
+func (a *agent) untrackProc(pid int) {
+	a.mu.Lock()
+	delete(a.activeProcs, pid)
+	a.mu.Unlock()
+}
+
+func (a *agent) terminateActiveProcs(sig syscall.Signal) {
+	a.mu.Lock()
+	pids := make([]int, 0, len(a.activeProcs))
+	for pid := range a.activeProcs {
+		pids = append(pids, pid)
+	}
+	a.mu.Unlock()
+	for _, pid := range pids {
+		_ = syscall.Kill(-pid, sig)
+	}
 }
 
 func (a *agent) register() error {
@@ -281,6 +324,9 @@ func (a *agent) deregister() {
 }
 
 func (a *agent) writeActivity() {
+	if a.ctx.Err() != nil {
+		return
+	}
 	payload := fmt.Sprintf(`{"pod":%q,"active":%d,"last_used_unix":%d}`, a.cfg.Pod, a.activeExecs.Load(), time.Now().Unix())
 	_ = toolbus.AtomicWriteFile(a.activityPath, []byte(payload), 0o644)
 }
@@ -296,20 +342,20 @@ func (a *agent) syncBusLocked() error {
 		log.Printf("tool-agent[%s]: %s", a.cfg.Pod, w)
 	}
 
-	catBytes, err := json.MarshalIndent(cat, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := toolbus.AtomicWriteFile(filepath.Join(a.cfg.SocketDir, "catalog.json"), catBytes, 0o644); err != nil {
-		return err
-	}
-
 	harnessSlug := toolbus.ArchSlug(a.cfg.HarnessArch)
 	shimSrc := filepath.Join(a.cfg.ToolbusRoot, "arch", harnessSlug, "tool-shim")
 	if _, err := os.Stat(shimSrc); err != nil {
 		shimSrc = filepath.Join(a.cfg.ToolbusRoot, "bin", "tool-shim")
 	}
-	return toolbus.SyncShimsDir(a.cfg.ShimDir, shimSrc, routes)
+	if err := toolbus.SyncShimsDir(a.cfg.ShimDir, shimSrc, routes); err != nil {
+		return err
+	}
+
+	catBytes, err := json.MarshalIndent(cat, "", "  ")
+	if err != nil {
+		return err
+	}
+	return toolbus.AtomicWriteFile(filepath.Join(a.cfg.SocketDir, "catalog.json"), catBytes, 0o644)
 }
 
 func (a *agent) syncLocalArchShims() {
@@ -419,6 +465,7 @@ func (a *agent) superviseDaemon(d protocol.DaemonSpec) {
 		}
 
 		pid := cmd.Process.Pid
+		startedAt := time.Now()
 		log.Printf("tool-agent[%s]: daemon %q started (pid=%d)", a.cfg.Pod, d.Name, pid)
 
 		waitDone := make(chan error, 1)
@@ -443,6 +490,9 @@ func (a *agent) superviseDaemon(d protocol.DaemonSpec) {
 		if a.ctx.Err() != nil {
 			return
 		}
+		if time.Since(startedAt) >= 10*time.Second {
+			backoff = 500 * time.Millisecond
+		}
 		log.Printf("tool-agent[%s]: daemon %q exited: %v", a.cfg.Pod, d.Name, waitErr)
 		if restartPolicy == "never" || (restartPolicy == "on-failure" && waitErr == nil) {
 			return
@@ -465,8 +515,10 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 		a.writeActivity()
 	}()
 
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var req protocol.ExecRequest
 	fds, leftover, err := toolbus.RecvMsgWithFDs(conn, &req)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: err.Error()})
@@ -494,10 +546,18 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 	// Keep cross-arch local shim dir fresh if pod arch != harness arch.
 	a.syncLocalArchShims()
 
-	bin, args, exportEnv, err := a.resolveCommand(req)
+	bin, args, exportEnv, exportTimeout, err := a.resolveCommand(req)
 	if err != nil {
 		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: err.Error()})
 		return
+	}
+
+	timeoutSec := a.cfg.ExecTimeoutSec
+	if exportTimeout > 0 {
+		timeoutSec = exportTimeout
+	}
+	if req.TimeoutSec > 0 {
+		timeoutSec = req.TimeoutSec
 	}
 
 	// Re-filter forwarded env on server side for defense in depth.
@@ -510,6 +570,7 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 	if clientID == "" {
 		clientID = strings.TrimSpace(allowedClientEnv["TOOLBUS_CLIENT_ID"])
 	}
+	var ownedTmpDir string
 	if clientID != "" {
 		sanitized := toolbus.SanitizeClientID(clientID)
 		childEnv["TOOLBUS_CLIENT_ID"] = sanitized
@@ -517,7 +578,21 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 			tmpDir := filepath.Join("/tmp", "tooldock-"+sanitized)
 			if err := os.MkdirAll(tmpDir, 0o700); err == nil {
 				childEnv["TMPDIR"] = tmpDir
+				ownedTmpDir = tmpDir
 			}
+		}
+	}
+
+	cred := a.childCredential()
+	if cred != nil {
+		uid, gid := int(cred.Uid), int(cred.Gid)
+		homeDir := filepath.Join("/tmp", fmt.Sprintf("tooldock-home-%d", uid))
+		if err := os.MkdirAll(homeDir, 0o755); err == nil {
+			_ = os.Chown(homeDir, uid, gid)
+			childEnv["HOME"] = homeDir
+		}
+		if ownedTmpDir != "" {
+			_ = os.Chown(ownedTmpDir, uid, gid)
 		}
 	}
 
@@ -527,14 +602,29 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 	cmd.Dir = a.resolveCwd(req.Cwd)
 
 	if req.IsTTY {
-		a.execTTY(conn, cmd, req, leftover)
+		a.execTTY(conn, cmd, req, cred, timeoutSec, leftover)
 		return
 	}
-	a.execPipe(conn, cmd, fds, leftover)
+	a.execPipe(conn, cmd, fds, cred, timeoutSec, leftover)
 	fds = nil // ownership transferred to execPipe
 }
 
-func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, leftover []byte) {
+func (a *agent) childCredential() *syscall.Credential {
+	if a.cfg.RunAsUID == nil || a.cfg.RunAsGID == nil {
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	uid := *a.cfg.RunAsUID
+	gid := *a.cfg.RunAsGID
+	if uid < 0 || gid < 0 || (uid == 0 && gid == 0) {
+		return nil
+	}
+	return &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+}
+
+func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, cred *syscall.Credential, timeoutSec int, leftover []byte) {
 	if len(fds) < 3 {
 		for _, fd := range fds {
 			_ = syscall.Close(fd)
@@ -558,7 +648,10 @@ func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, leftover 
 	cmd.Stdin = stdinFile
 	cmd.Stdout = stdoutFile
 	cmd.Stderr = stderrFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:    true,
+		Credential: cred,
+	}
 
 	if err := cmd.Start(); err != nil {
 		closeStdio()
@@ -569,6 +662,8 @@ func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, leftover 
 	closeStdio()
 
 	pid := cmd.Process.Pid
+	a.trackProc(pid)
+	defer a.untrackProc(pid)
 	if err := sendControl(conn, protocol.ControlMsg{Type: "started", PID: pid}); err != nil {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		_ = cmd.Wait()
@@ -576,18 +671,30 @@ func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, leftover 
 	}
 
 	done := make(chan struct{})
+	var timedOut atomic.Bool
 	go a.readControlLoop(conn, leftover, pid, nil, done)
+	if timeoutSec > 0 {
+		go a.enforceTimeout(pid, timeoutSec, &timedOut, done)
+	}
 
 	waitErr := cmd.Wait()
 	close(done)
+	// Reap any orphaned background grandchildren (e.g. `sh -c "sleep 60 &"`) still holding
+	// inherited stdout/stderr pipe FDs open so Harness command substitution never hangs.
+	reapProcessGroup(pid)
 
-	_ = sendControl(conn, protocol.ControlMsg{
+	exitMsg := protocol.ControlMsg{
 		Type: "exit",
 		Code: exitCodeFromErr(waitErr),
-	})
+	}
+	if timedOut.Load() {
+		exitMsg.Code = 124
+		exitMsg.Message = fmt.Sprintf("tool-agent[%s]: command timed out after %ds", a.cfg.Pod, timeoutSec)
+	}
+	_ = sendControl(conn, exitMsg)
 }
 
-func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequest, leftover []byte) {
+func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequest, cred *syscall.Credential, timeoutSec int, leftover []byte) {
 	rows, cols := req.Rows, req.Cols
 	if rows == 0 {
 		rows = 24
@@ -596,14 +703,44 @@ func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequ
 		cols = 80
 	}
 
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
-	if err != nil {
-		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty start %s: %v", cmd.Path, err)})
-		return
+	var ptmx *os.File
+	var err error
+	if cred != nil {
+		var tty *os.File
+		ptmx, tty, err = pty.Open()
+		if err != nil {
+			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty open: %v", err)})
+			return
+		}
+		_ = pty.Setsize(ptmx, &pty.Winsize{Rows: rows, Cols: cols})
+		_ = os.Chown(tty.Name(), int(cred.Uid), int(cred.Gid))
+		cmd.Stdin = tty
+		cmd.Stdout = tty
+		cmd.Stderr = tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Setsid:     true,
+			Setctty:    true,
+			Credential: cred,
+		}
+		if err = cmd.Start(); err != nil {
+			_ = tty.Close()
+			_ = ptmx.Close()
+			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty start %s: %v", cmd.Path, err)})
+			return
+		}
+		_ = tty.Close()
+	} else {
+		ptmx, err = pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
+		if err != nil {
+			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty start %s: %v", cmd.Path, err)})
+			return
+		}
 	}
 	defer ptmx.Close()
 
 	pid := cmd.Process.Pid
+	a.trackProc(pid)
+	defer a.untrackProc(pid)
 	if err := toolbus.SendMsgWithFDs(conn, protocol.ControlMsg{Type: "started", PID: pid}, int(ptmx.Fd())); err != nil {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		_ = cmd.Wait()
@@ -611,22 +748,66 @@ func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequ
 	}
 
 	done := make(chan struct{})
+	var timedOut atomic.Bool
 	go a.readControlLoop(conn, leftover, pid, ptmx, done)
+	if timeoutSec > 0 {
+		go a.enforceTimeout(pid, timeoutSec, &timedOut, done)
+	}
 
 	waitErr := cmd.Wait()
 	close(done)
+	reapProcessGroup(pid)
 
 	// Wait briefly to let final PTY output flush before sending exit frame.
 	time.Sleep(15 * time.Millisecond)
-	_ = sendControl(conn, protocol.ControlMsg{
+	exitMsg := protocol.ControlMsg{
 		Type: "exit",
 		Code: exitCodeFromErr(waitErr),
-	})
+	}
+	if timedOut.Load() {
+		exitMsg.Code = 124
+		exitMsg.Message = fmt.Sprintf("tool-agent[%s]: command timed out after %ds", a.cfg.Pod, timeoutSec)
+	}
+	_ = sendControl(conn, exitMsg)
+}
+
+func reapProcessGroup(pid int) {
+	if syscall.Kill(-pid, 0) != nil {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	for i := 0; i < 10; i++ {
+		if syscall.Kill(-pid, 0) != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
+
+func (a *agent) enforceTimeout(pid, timeoutSec int, timedOut *atomic.Bool, done <-chan struct{}) {
+	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		timedOut.Store(true)
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		grace := time.NewTimer(2 * time.Second)
+		defer grace.Stop()
+		select {
+		case <-done:
+		case <-grace.C:
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
 }
 
 func (a *agent) readControlLoop(conn *net.UnixConn, leftover []byte, pid int, ptmx *os.File, done <-chan struct{}) {
 	reader := io.MultiReader(bytes.NewReader(leftover), conn)
 	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), 256*1024)
 	for scanner.Scan() {
 		var msg protocol.ControlMsg
 		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
@@ -651,20 +832,20 @@ func (a *agent) readControlLoop(conn *net.UnixConn, leftover []byte, pid int, pt
 	}
 }
 
-func (a *agent) resolveCommand(req protocol.ExecRequest) (string, []string, map[string]string, error) {
+func (a *agent) resolveCommand(req protocol.ExecRequest) (string, []string, map[string]string, int, error) {
 	if exp, ok := a.exportsByName[req.Command]; ok {
 		args := make([]string, 0, len(exp.PrependArgs)+len(req.Args))
 		args = append(args, exp.PrependArgs...)
 		args = append(args, req.Args...)
-		return exp.Bin, args, exp.Env, nil
+		return exp.Bin, args, exp.Env, exp.TimeoutSec, nil
 	}
 	if req.RawExec {
 		if req.Command == "" {
-			return "", nil, nil, fmt.Errorf("empty command")
+			return "", nil, nil, 0, fmt.Errorf("empty command")
 		}
-		return req.Command, req.Args, nil, nil
+		return req.Command, req.Args, nil, 0, nil
 	}
-	return "", nil, nil, fmt.Errorf("command %q is not exported by pod %q", req.Command, a.cfg.Pod)
+	return "", nil, nil, 0, fmt.Errorf("command %q is not exported by pod %q", req.Command, a.cfg.Pod)
 }
 
 func (a *agent) resolveCwd(reqCwd string) string {

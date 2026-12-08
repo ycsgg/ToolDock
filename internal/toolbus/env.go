@@ -34,6 +34,7 @@ var DefaultForwardEnvPatterns = []string{
 	"TOOLBUS_MAX_HOPS",
 	"TOOLBUS_SOCKET_DIR",
 	"TOOLBUS_CLIENT_ID",
+	"TOOLBUS_EXEC_TIMEOUT",
 }
 
 // ApplyEnvSteps applies ordered EnvOps onto a base environment map.

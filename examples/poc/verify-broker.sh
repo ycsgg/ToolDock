@@ -30,7 +30,7 @@ assert_contains() {
 
 cleanup() {
   if [ -f "$COMPOSE_FILE" ]; then
-    docker compose -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
+    "$TOOLDOCK_BIN" down -o "$GEN_DIR" -v >/dev/null 2>&1 || true
   fi
   # Double check no orphan dynamic containers remain
   for cid in $(docker ps -aq --filter label=tooldock.project=tooldock-poc --filter label=tooldock.managed=true); do
@@ -49,7 +49,7 @@ docker compose -f "$COMPOSE_FILE" up -d
 
 ready=0
 for i in $(seq 1 30); do
-  if docker compose -f "$COMPOSE_FILE" exec -T harness test -e /opt/tool-shims/bin/tooldock-mount; then
+  if docker compose -f "$COMPOSE_FILE" exec -T harness test -e /run/toolbus/catalog.json; then
     ready=1
     break
   fi
@@ -59,7 +59,12 @@ done
 pass "tooldock-broker registered and installed shims with 0 tool pods running"
 
 echo "==> 3. Verify tooldock-available shows all 4 pods as [available] (none mounted yet)"
-avail_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'tooldock-available')"
+if ! avail_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'tooldock-available' 2>&1)"; then
+  echo "--- DIAGNOSTICS (verify-broker.sh check 3 failed: $avail_out) ---" >&2
+  docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'echo "PATH=$PATH"; ls -la /etc/profile.d /opt/tool-shims/bin /run/toolbus /run/toolbus/registry; cat /etc/profile.d/tooldock.sh 2>&1' >&2 || true
+  docker compose -f "$COMPOSE_FILE" logs >&2 || true
+  fail "tooldock-available failed in login shell"
+fi
 printf '%s\n' "$avail_out"
 assert_contains "$avail_out" "alpha" "tooldock-available lists alpha"
 assert_contains "$avail_out" "available" "Pods start unmounted [available]"
@@ -104,10 +109,10 @@ if docker compose -f "$COMPOSE_FILE" exec -T harness test -e /opt/tool-shims/bin
 fi
 pass "alpha-transform shim cleaned up after unmount"
 
-echo "==> 9. Verify docker compose down triggers broker shutdown cleanup of remaining dynamic pods"
-docker compose -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null
+echo "==> 9. Verify tooldock down cleanly stops and removes all remaining dynamic pods"
+"$TOOLDOCK_BIN" down -o "$GEN_DIR" -v >/dev/null
 leftover="$(docker ps -aq --filter label=tooldock.project=tooldock-poc --filter label=tooldock.managed=true)"
-assert_eq "$leftover" "" "Broker cleanly stopped and removed all dynamically mounted pods on compose down"
+assert_eq "$leftover" "" "tooldock down cleanly stopped and removed all dynamically mounted pods"
 
 echo ""
 echo "ALL 9 SELF-SERVICE BROKER POC CHECKS PASSED!"

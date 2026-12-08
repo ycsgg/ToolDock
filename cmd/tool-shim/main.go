@@ -46,8 +46,19 @@ func run() int {
 	var cmdName string
 	var cmdArgs []string
 	var rawExec bool
+	timeoutSec := parseTimeoutEnv(os.Getenv("TOOLBUS_EXEC_TIMEOUT"))
 
 	if invoked == "toolrun" || invoked == "tool-shim" {
+		// Parse optional leading --timeout <dur|sec> flag before <pod> <cmd>
+		for len(args) >= 2 && (args[0] == "--timeout" || args[0] == "-t") {
+			t := parseTimeoutEnv(args[1])
+			if t <= 0 {
+				fmt.Fprintf(os.Stderr, "toolrun: invalid timeout %q (expected seconds or Go duration like 10s)\n", args[1])
+				return 2
+			}
+			timeoutSec = t
+			args = args[2:]
+		}
 		if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 			printUsage()
 			return 0
@@ -66,7 +77,7 @@ func run() int {
 			return 0
 		}
 		if len(args) < 2 {
-			fmt.Fprintf(os.Stderr, "toolrun: expected <pod> <command> [args...]\n")
+			fmt.Fprintf(os.Stderr, "toolrun: expected [--timeout 10s] <pod> <command> [args...]\n")
 			return 2
 		}
 		targetPod = args[0]
@@ -103,9 +114,17 @@ func run() int {
 		return 125
 	}
 
-	// Cold path: if effectivePod is not running yet but targetPod is advertised as lazy by tool-broker,
-	// transparently wake it via broker.sock (quietly, without touching stdout) and then direct-dial.
-	if targetEntry == nil && lazy != nil && isLazyPod(lazy, targetPod) {
+	// Fast warm path: dial existing socket directly (1 syscall, zero extra probe).
+	// Cold / self-healing path: if pod is not running or socket is dead (e.g. SIGKILL / just idle-reaped)
+	// and targetPod is lazy, wake/heal via broker.sock once and then direct-dial.
+	var conn *net.UnixConn
+	if targetEntry != nil {
+		if c, err := dialUnixTimeout(targetEntry.Socket, 5*time.Second); err == nil {
+			conn = c
+		}
+	}
+
+	if conn == nil && lazy != nil && isLazyPod(lazy, targetPod) {
 		if err := wakeLazyPod(lazy.BrokerSocket, targetPod, clientID); err != nil {
 			fmt.Fprintf(os.Stderr, "tool-shim: cold-start pod %q failed: %v\n", targetPod, err)
 			return 126
@@ -116,14 +135,27 @@ func run() int {
 			return 126
 		}
 		targetEntry = findEntry(entries, effectivePod)
+		if targetEntry != nil {
+			if c, err := dialUnixTimeout(targetEntry.Socket, 5*time.Second); err == nil {
+				conn = c
+			} else {
+				fmt.Fprintf(os.Stderr, "tool-shim: connect to pod %q (%s) after cold-start: %v\n", targetEntry.Pod, targetEntry.Socket, err)
+				return 126
+			}
+		}
 	}
 
 	if targetEntry == nil {
 		fmt.Fprintf(os.Stderr, "tool-shim: pod %q is not running or not registered in %s\n", targetPod, socketDir)
 		return 127
 	}
+	if conn == nil {
+		fmt.Fprintf(os.Stderr, "tool-shim: pod %q (%s) is unreachable (crashed or stopped)\n", targetEntry.Pod, targetEntry.Socket)
+		return 126
+	}
+	defer conn.Close()
 
-	return execRemote(targetEntry, clientID, cmdName, cmdArgs, rawExec)
+	return execRemoteConn(conn, targetEntry, clientID, cmdName, cmdArgs, rawExec, timeoutSec)
 }
 
 func findEntry(entries []protocol.RegistryEntry, pod string) *protocol.RegistryEntry {
@@ -182,14 +214,41 @@ func filterPodsForClient(pods []protocol.RegistryEntry, clientID string) []proto
 	return out
 }
 
+func dialUnixTimeout(socketPath string, timeout time.Duration) (*net.UnixConn, error) {
+	c, err := net.DialTimeout("unix", socketPath, timeout)
+	if err != nil {
+		return nil, err
+	}
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		_ = c.Close()
+		return nil, fmt.Errorf("unexpected conn type for %s", socketPath)
+	}
+	return uc, nil
+}
+
 // wakeLazyPod asks tool-broker to mount targetPod quietly (stdout -> /dev/null so pipelines stay clean).
+// Respects SIGINT/SIGTERM and a 45s bounded deadline so a hung broker never freezes the caller.
 func wakeLazyPod(brokerSocket, targetPod, clientID string) error {
-	addr := &net.UnixAddr{Name: brokerSocket, Net: "unix"}
-	conn, err := net.DialUnix("unix", nil, addr)
+	conn, err := dialUnixTimeout(brokerSocket, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("dial broker %s: %w", brokerSocket, err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(45 * time.Second))
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	stopSig := make(chan struct{})
+	defer close(stopSig)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-stopSig:
+		case <-sigCh:
+			_ = conn.Close()
+		}
+	}()
 
 	devNullIn, err := os.OpenFile(os.DevNull, os.O_RDONLY, 0)
 	if err != nil {
@@ -205,7 +264,7 @@ func wakeLazyPod(brokerSocket, targetPod, clientID string) error {
 	req := protocol.ExecRequest{
 		Command:   "tooldock-mount",
 		ClientID:  clientID,
-		Args:      []string{"--quiet", targetPod},
+		Args:      []string{"--quiet", "--no-lease", targetPod},
 		UseFDPass: true,
 	}
 	if err := toolbus.SendMsgWithFDs(conn, req, int(devNullIn.Fd()), int(devNullOut.Fd()), int(os.Stderr.Fd())); err != nil {
@@ -226,6 +285,7 @@ func wakeLazyPod(brokerSocket, targetPod, clientID string) error {
 
 	reader := io.MultiReader(bytes.NewReader(leftover), conn)
 	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), 256*1024)
 	for scanner.Scan() {
 		var msg protocol.ControlMsg
 		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
@@ -244,27 +304,20 @@ func wakeLazyPod(brokerSocket, targetPod, clientID string) error {
 	return fmt.Errorf("broker closed connection before mount completed")
 }
 
-func execRemote(entry *protocol.RegistryEntry, clientID, cmdName string, cmdArgs []string, rawExec bool) int {
-	addr := &net.UnixAddr{Name: entry.Socket, Net: "unix"}
-	conn, err := net.DialUnix("unix", nil, addr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "tool-shim: connect to pod %q (%s): %v\n", entry.Pod, entry.Socket, err)
-		return 126
-	}
-	defer conn.Close()
-
+func execRemoteConn(conn *net.UnixConn, entry *protocol.RegistryEntry, clientID, cmdName string, cmdArgs []string, rawExec bool, timeoutSec int) int {
 	cwd, _ := os.Getwd()
 	isTTY := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 
 	req := protocol.ExecRequest{
-		Command:   cmdName,
-		ClientID:  clientID,
-		RawExec:   rawExec,
-		Args:      cmdArgs,
-		Cwd:       cwd,
-		Env:       toolbus.FilterForwardEnv(os.Environ(), entry.ForwardEnv),
-		IsTTY:     isTTY,
-		UseFDPass: !isTTY,
+		Command:    cmdName,
+		ClientID:   clientID,
+		RawExec:    rawExec,
+		Args:       cmdArgs,
+		Cwd:        cwd,
+		Env:        toolbus.FilterForwardEnv(os.Environ(), entry.ForwardEnv),
+		TimeoutSec: timeoutSec,
+		IsTTY:      isTTY,
+		UseFDPass:  !isTTY,
 	}
 
 	if isTTY {
@@ -286,8 +339,10 @@ func execRemote(entry *protocol.RegistryEntry, clientID, cmdName string, cmdArgs
 		}
 	}
 
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var firstMsg protocol.ControlMsg
 	recFDs, leftover, err := toolbus.RecvMsgWithFDs(conn, &firstMsg)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tool-shim: read start response: %v\n", err)
 		return 126
@@ -384,6 +439,7 @@ func execRemote(entry *protocol.RegistryEntry, clientID, cmdName string, cmdArgs
 	// Read control stream until exit or error.
 	reader := io.MultiReader(bytes.NewReader(leftover), conn)
 	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), 256*1024)
 	exitCode := 126
 	for scanner.Scan() {
 		var msg protocol.ControlMsg
@@ -398,6 +454,9 @@ func execRemote(entry *protocol.RegistryEntry, clientID, cmdName string, cmdArgs
 				case <-ptyDone:
 				case <-time.After(300 * time.Millisecond):
 				}
+			}
+			if msg.Message != "" {
+				fmt.Fprintf(os.Stderr, "%s\n", msg.Message)
 			}
 			return exitCode
 		case "error":
@@ -476,13 +535,31 @@ func signalName(sig os.Signal) string {
 	}
 }
 
+func parseTimeoutEnv(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return n
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		sec := int(d.Seconds())
+		if sec <= 0 {
+			sec = 1
+		}
+		return sec
+	}
+	return 0
+}
+
 func printUsage() {
 	fmt.Print(`toolrun - ToolDock transparent cross-container runner
 
 Usage:
-  toolrun <pod> <command> [args...]   Run command inside a specific ToolDock pod
-  toolrun --list                      List active pods and exported tools
-  toolrun --catalog                   Print live ToolBus catalog JSON
+  toolrun [--timeout 10s] <pod> <command> [args...]   Run command inside a specific ToolDock pod
+  toolrun --list                                      List active/lazy pods and exported tools
+  toolrun --catalog                                   Print live ToolBus catalog JSON
 `)
 }
 

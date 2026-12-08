@@ -30,7 +30,7 @@ assert_contains() {
 
 cleanup() {
   if [ -f "$COMPOSE_FILE" ]; then
-    docker compose -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
+    "$TOOLDOCK_BIN" down -o "$GEN_DIR" -v >/dev/null 2>&1 || true
   fi
   for cid in $(docker ps -aq --filter label=tooldock.project=tooldock-poc --filter label=tooldock.managed=true); do
     docker rm -f "$cid" >/dev/null 2>&1 || true

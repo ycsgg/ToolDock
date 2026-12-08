@@ -32,11 +32,12 @@ assert_contains() {
 cleanup() {
   docker rm -f tooldock-multi-harness-a tooldock-multi-harness-b >/dev/null 2>&1 || true
   if [ -f "$COMPOSE_FILE" ]; then
-    docker compose -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
+    "$TOOLDOCK_BIN" down -o "$GEN_DIR" -v >/dev/null 2>&1 || true
   fi
   for cid in $(docker ps -aq --filter label=tooldock.project=tooldock-multi --filter label=tooldock.managed=true); do
     docker rm -f "$cid" >/dev/null 2>&1 || true
   done
+  docker volume rm tooldock-multi-toolbus-bus tooldock-multi-toolbus-shims >/dev/null 2>&1 || true
   rm -rf "$GEN_DIR" "$WS_ROOT"
 }
 trap cleanup EXIT
@@ -56,7 +57,7 @@ for agent in agent-a agent-b; do
     -e "TOOLBUS_SOCKET_DIR=/run/toolbus" \
     -e "PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -v "$WS_ROOT/$agent:/workspaces/$agent" \
-    -v tooldock-multi-toolbus-bus:/run/toolbus \
+    -v tooldock-multi-toolbus-bus:/run/toolbus:ro \
     -v tooldock-multi-toolbus-shims:/opt/tool-shims/bin:ro \
     -v "$GEN_DIR/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro" \
     alpine:3.21 sleep infinity >/dev/null

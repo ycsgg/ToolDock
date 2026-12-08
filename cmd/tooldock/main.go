@@ -1,13 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/tooldock/tooldock/internal/protocol"
 	"github.com/tooldock/tooldock/internal/render"
 	"github.com/tooldock/tooldock/internal/spec"
 )
@@ -28,7 +32,15 @@ func main() {
 	case "graph":
 		err = cmdGraph(args)
 	case "render":
-		err = cmdRender(args)
+		_, err = cmdRender(args)
+	case "up":
+		err = cmdUp(args)
+	case "down":
+		err = cmdDown(args)
+	case "status":
+		err = cmdStatus(args)
+	case "logs":
+		err = cmdLogs(args)
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -85,7 +97,11 @@ func cmdGraph(args []string) error {
 		if arch == "" {
 			arch = s.Toolbus.HarnessArch
 		}
-		fmt.Printf("pod %-12s [%s] image=%s\n", id, arch, pod.Image)
+		sharing := pod.Sharing
+		if sharing == "" {
+			sharing = "shared"
+		}
+		fmt.Printf("pod %-12s [%s, %s] image=%s\n", id, arch, sharing, pod.Image)
 		if len(layers) == 0 {
 			fmt.Printf("  layers: (none)\n")
 		} else {
@@ -113,22 +129,22 @@ func cmdGraph(args []string) error {
 	return nil
 }
 
-func cmdRender(args []string) error {
+func cmdRender(args []string) (*render.Result, error) {
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	file := fs.String("f", "tooldock.yaml", "path to tooldock.yaml")
 	outDir := fs.String("o", ".tooldock", "output directory for generated compose & configs")
 	pods := fs.String("pods", "", "comma-separated subset of pods to start statically (use 'none' for 0 static pods)")
 	noHarness := fs.Bool("no-harness", false, "omit harness service even if defined in spec")
 	withBroker := fs.Bool("with-broker", false, "enable tooldock-broker sidecar for self-service on-demand mounting")
-	lazy := fs.Bool("lazy", false, "enable transparent cold-start via tooldock-broker (implies --with-broker)")
+	lazy := fs.Bool("lazy", false, "opt-in transparent cold-start via tooldock-broker (disabled by default; implies --with-broker)")
 	idleTimeout := fs.Int("idle-timeout", 0, "auto-unmount dynamically mounted pods after N idle seconds (0 = disabled)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return nil, err
 	}
 
 	s, err := spec.Load(*file)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var filter []string
@@ -146,7 +162,7 @@ func cmdRender(args []string) error {
 		IdleTimeoutSec: *idleTimeout,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	fmt.Printf("Rendered %d static pod(s): %s\n", len(res.RenderedPods), strings.Join(res.RenderedPods, ", "))
@@ -157,7 +173,117 @@ func cmdRender(args []string) error {
 	if res.BrokerPath != "" {
 		fmt.Printf("  broker  : %s\n", res.BrokerPath)
 	}
+	return res, nil
+}
+
+func cmdUp(args []string) error {
+	res, err := cmdRender(args)
+	if err != nil {
+		return err
+	}
+	return runPassthrough("docker", "compose", "-f", res.ComposePath, "up", "-d")
+}
+
+func cmdDown(args []string) error {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	outDir := fs.String("o", ".tooldock", "rendered output directory")
+	volumes := fs.Bool("v", false, "also remove named volumes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	composePath, err := requireCompose(*outDir)
+	if err != nil {
+		return err
+	}
+
+	// Clean up any broker-managed dynamic containers for this project before tearing down the compose stack.
+	brokerCfgPath := filepath.Join(*outDir, "configs", "broker.json")
+	if raw, err := os.ReadFile(brokerCfgPath); err == nil {
+		var bcfg protocol.BrokerConfig
+		if json.Unmarshal(raw, &bcfg) == nil && bcfg.Project != "" {
+			out, err := exec.Command("docker", "ps", "-aq",
+				"--filter", "label=tooldock.project="+bcfg.Project,
+				"--filter", "label=tooldock.managed=true",
+			).Output()
+			if err == nil {
+				for _, cid := range strings.Fields(string(out)) {
+					_ = exec.Command("docker", "stop", "-t", "5", cid).Run()
+					_ = exec.Command("docker", "rm", "-f", cid).Run()
+				}
+			}
+		}
+	}
+
+	cmdArgs := []string{"compose", "-f", composePath, "down", "--remove-orphans"}
+	if *volumes {
+		cmdArgs = append(cmdArgs, "-v")
+	}
+	return runPassthrough("docker", cmdArgs...)
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	outDir := fs.String("o", ".tooldock", "rendered output directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	composePath, err := requireCompose(*outDir)
+	if err != nil {
+		return err
+	}
+	fmt.Println("== Compose Services ==")
+	if err := runPassthrough("docker", "compose", "-f", composePath, "ps"); err != nil {
+		return err
+	}
+	brokerCfgPath := filepath.Join(*outDir, "configs", "broker.json")
+	if raw, err := os.ReadFile(brokerCfgPath); err == nil {
+		var bcfg protocol.BrokerConfig
+		if json.Unmarshal(raw, &bcfg) == nil && bcfg.Project != "" {
+			fmt.Println("\n== Broker-Managed Dynamic Pods ==")
+			_ = runPassthrough("docker", "ps", "-a",
+				"--filter", "label=tooldock.project="+bcfg.Project,
+				"--filter", "label=tooldock.managed=true",
+				"--format", "table {{.Names}}\t{{.Label \"tooldock.pod\"}}\t{{.Status}}",
+			)
+		}
+	}
 	return nil
+}
+
+func cmdLogs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	outDir := fs.String("o", ".tooldock", "rendered output directory")
+	follow := fs.Bool("f", false, "follow log output")
+	tail := fs.Int("tail", 100, "number of lines to show from the end")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	composePath, err := requireCompose(*outDir)
+	if err != nil {
+		return err
+	}
+	cmdArgs := []string{"compose", "-f", composePath, "logs", "--tail", strconv.Itoa(*tail)}
+	if *follow {
+		cmdArgs = append(cmdArgs, "-f")
+	}
+	cmdArgs = append(cmdArgs, fs.Args()...)
+	return runPassthrough("docker", cmdArgs...)
+}
+
+func requireCompose(outDir string) (string, error) {
+	p := filepath.Join(outDir, "docker-compose.generated.yml")
+	if _, err := os.Stat(p); err != nil {
+		return "", fmt.Errorf("missing %s (run 'tooldock render' or 'tooldock up' first)", p)
+	}
+	return p, nil
+}
+
+func runPassthrough(bin string, args ...string) error {
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 func printUsage() {
@@ -167,5 +293,9 @@ Usage:
   tooldock validate -f <tooldock.yaml>
   tooldock graph    -f <tooldock.yaml>
   tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+  tooldock up       -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+  tooldock down     [-o .tooldock] [-v]
+  tooldock status   [-o .tooldock]
+  tooldock logs     [-o .tooldock] [-f] [--tail 100] [service...]
 `)
 }

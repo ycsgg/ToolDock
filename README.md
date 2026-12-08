@@ -59,7 +59,11 @@ make build
 # CLI subcommands
 ./bin/tooldock validate -f <stack.yaml>
 ./bin/tooldock graph    -f <stack.yaml>
-./bin/tooldock render   -f <stack.yaml> -o <out-dir> [--pods podA,podB] [--no-harness]
+./bin/tooldock render   -f <stack.yaml> -o <out-dir> [--pods podA,podB|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+./bin/tooldock up       -f <stack.yaml> -o <out-dir> [--pods podA,podB|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+./bin/tooldock status   -o <out-dir>
+./bin/tooldock logs     -o <out-dir> [-f] [--tail 100] [service...]
+./bin/tooldock down     -o <out-dir> [-v]
 ```
 
 `tooldock render` produces 5 artifacts in `<out-dir>`:
@@ -120,6 +124,8 @@ project: my-stack
 workspace:
   host_path: ./workspace          # optional; omit to use named volume <project>-workspace
   mount_path: /workspace          # MUST match Harness working directory path
+  uid: 1000                       # optional; tool-agent runs child commands as uid:gid for file ownership alignment
+  gid: 1000
 
 toolbus:
   image: tooldock/toolbus:local
@@ -127,6 +133,7 @@ toolbus:
   shim_dir: /opt/tool-shims/bin
   conflict_policy: error          # error (fail fast) | first
   max_hops: 8                     # max cross-pod call depth
+  exec_timeout_sec: 0             # optional global command timeout in seconds (0 = unlimited; exits 124 on timeout)
   forward_env:                    # optional extra allowlist patterns (secrets are stripped by default)
     - MY_APP_*
 
@@ -201,7 +208,7 @@ Any existing Harness container (e.g., `codex`, `claude-code`, or any custom/clos
 ### Required Contract
 
 1. **Workspace mount**: Same absolute path as `workspace.mount_path` (e.g., `/workspace`) so `cwd` and relative/absolute file paths match 1:1 across Harness and all Pods.
-2. **Bus volume (`rw`)**: `<project>-toolbus-bus:/run/toolbus` (Unix sockets + live registry + `catalog.json`).
+2. **Bus volume (`ro`)**: `<project>-toolbus-bus:/run/toolbus:ro` (read-only for Harness — Linux allows connecting to `0666` Unix sockets on `:ro` mounts while preventing agents from accidentally deleting or corrupting ToolBus metadata/sockets).
 3. **Shims volume (`ro`)**: `<project>-toolbus-shims:/opt/tool-shims/bin:ro` (static `tool-shim` binary + `toolrun` + exported command symlinks).
 4. **Login-shell `PATH` protection (`ro`, strongly recommended)**: `<out-dir>/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro` so harnesses that execute commands via login shells (`/bin/bash -lc`, `/bin/sh -lc`, e.g., Codex CLI) do not lose `/opt/tool-shims/bin` when `/etc/profile` resets `PATH`.
 5. **Environment**:
@@ -222,7 +229,7 @@ services:
       - PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     volumes:
       - ./workspace:/workspace                        # or <project>-workspace:/workspace
-      - my-stack-toolbus-bus:/run/toolbus
+      - my-stack-toolbus-bus:/run/toolbus:ro
       - my-stack-toolbus-shims:/opt/tool-shims/bin:ro
       - ./.tooldock/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro
 
@@ -241,7 +248,7 @@ docker run --rm -it \
   -e TOOLBUS_SOCKET_DIR=/run/toolbus \
   -e PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   -v "$(pwd)/workspace:/workspace" \
-  -v my-stack-toolbus-bus:/run/toolbus \
+  -v my-stack-toolbus-bus:/run/toolbus:ro \
   -v my-stack-toolbus-shims:/opt/tool-shims/bin:ro \
   -v "$(pwd)/.tooldock/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro" \
   your-blackbox-harness:latest
@@ -275,11 +282,10 @@ ToolDock keeps the mounted tool list automatically synchronized whenever Pods st
     - `tooldock-available [--json]` — inspect whitelisted Pods (`mounted`, `lazy`, or `available`) and their exported tools
     - `tooldock-mount [--quiet] <pod> [pod2 ...]` — start whitelisted Pod(s) with full DAG layers and wait until ready on ToolBus
     - `tooldock-unmount <pod> [pod2 ...]` — stop and remove broker-managed Pod(s) to free memory
-- **Transparent Cold-Start & Idle Auto-Reclaim (`--lazy`, `--idle-timeout`)**:
-  Enable globally via `--lazy` (or `toolbus.broker.lazy: true`) or per-Pod via `lazy: true` in `tooldock.yaml`:
+- **Transparent Cold-Start & Idle Auto-Reclaim (`--lazy`, `--idle-timeout` — opt-in, disabled by default)**:
+  Disabled by default so Pods only cold-start when you explicitly opt in via `--lazy` (or `toolbus.broker.lazy: true` / per-Pod `lazy: true`):
   ```bash
-  ./bin/tooldock render -f tooldock.yaml -o .tooldock --lazy --idle-timeout 600
-  docker compose -f .tooldock/docker-compose.generated.yml up -d
+  ./bin/tooldock up -f tooldock.yaml -o .tooldock --lazy --idle-timeout 600
   ```
   - All lazy Pod commands appear immediately on `/opt/tool-shims/bin` and `toolrun --list` (`[lazy]`) with **0 tool containers running**.
   - On first invocation of any lazy command (including Unix pipelines, `toolrun`, or interactive TTY), `tool-shim` quietly wakes the target Pod via `tooldock-broker` (never writing to `stdout`), then connects **directly** to the Pod's Unix socket. Subsequent warm calls bypass the broker completely with zero proxy overhead.
@@ -305,7 +311,7 @@ Multiple independent Agent/Harness containers can share **one** ToolDock pool (`
      -e TOOLBUS_SOCKET_DIR=/run/toolbus \
      -e PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
      -v "$(pwd)/workspaces/agent-a:/workspaces/agent-a" \
-     -v my-stack-toolbus-bus:/run/toolbus \
+     -v my-stack-toolbus-bus:/run/toolbus:ro \
      -v my-stack-toolbus-shims:/opt/tool-shims/bin:ro \
      -v "$(pwd)/.tooldock/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro" \
      your-agent-harness:latest

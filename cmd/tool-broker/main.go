@@ -47,23 +47,33 @@ var brokerExports = []protocol.CatalogExport{
 }
 
 type broker struct {
-	cfg        protocol.BrokerConfig
-	docker     *dockerapi.Client
-	socketPath string
+	cfg           protocol.BrokerConfig
+	docker        *dockerapi.Client
+	cleanupOnExit bool
+	socketPath    string
 	regPath    string
 	lazyPath   string
+	leasesPath string
 	lockPath   string
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-	opMu   sync.Mutex
-	leases map[string]map[string]bool // shared podID -> set of clientIDs
+
+	podLocksMu sync.Mutex
+	podLocks   map[string]*sync.Mutex // per instancePodID lock for true parallel mounts
+
+	quotaMu        sync.Mutex
+	inFlightMounts int
+
+	leasesMu sync.Mutex
+	leases   map[string]map[string]bool // shared podID -> set of clientIDs (persisted to leases.json)
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	cfgPath := flag.String("config", "/etc/tooldock/broker.json", "path to broker config json")
+	cleanupOnExit := flag.Bool("cleanup-on-exit", false, "stop and remove all broker-managed dynamic pods on SIGTERM")
 	flag.Parse()
 
 	raw, err := os.ReadFile(*cfgPath)
@@ -76,7 +86,7 @@ func main() {
 	}
 	applyDefaults(&cfg)
 
-	b := newBroker(cfg)
+	b := newBroker(cfg, *cleanupOnExit)
 	if err := b.run(); err != nil {
 		log.Fatalf("tool-broker: %v", err)
 	}
@@ -109,19 +119,82 @@ func applyDefaults(cfg *protocol.BrokerConfig) {
 	}
 }
 
-func newBroker(cfg protocol.BrokerConfig) *broker {
+func newBroker(cfg protocol.BrokerConfig, cleanupOnExit bool) *broker {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &broker{
-		cfg:        cfg,
-		docker:     dockerapi.NewClient(cfg.DockerSocket),
-		socketPath: filepath.Join(cfg.SocketDir, brokerPodID+".sock"),
+		cfg:           cfg,
+		docker:        dockerapi.NewClient(cfg.DockerSocket),
+		cleanupOnExit: cleanupOnExit,
+		socketPath:    filepath.Join(cfg.SocketDir, brokerPodID+".sock"),
 		regPath:    filepath.Join(cfg.SocketDir, "registry", brokerPodID+".json"),
 		lazyPath:   filepath.Join(cfg.SocketDir, "lazy.json"),
+		leasesPath: filepath.Join(cfg.SocketDir, "leases.json"),
 		lockPath:   filepath.Join(cfg.SocketDir, ".lock"),
 		ctx:        ctx,
 		cancel:     cancel,
+		podLocks:   make(map[string]*sync.Mutex),
 		leases:     make(map[string]map[string]bool),
 	}
+}
+
+func (b *broker) podMutex(key string) *sync.Mutex {
+	b.podLocksMu.Lock()
+	defer b.podLocksMu.Unlock()
+	m, ok := b.podLocks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		b.podLocks[key] = m
+	}
+	return m
+}
+
+func (b *broker) loadLeases() {
+	raw, err := os.ReadFile(b.leasesPath)
+	if err != nil {
+		return
+	}
+	var disk map[string][]string
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return
+	}
+	active := b.activePodSet()
+	b.leasesMu.Lock()
+	defer b.leasesMu.Unlock()
+	for podID, clients := range disk {
+		if !active[podID] {
+			continue
+		}
+		set := make(map[string]bool, len(clients))
+		for _, c := range clients {
+			if c != "" {
+				set[c] = true
+			}
+		}
+		if len(set) > 0 {
+			b.leases[podID] = set
+		}
+	}
+	b.saveLeasesLocked()
+}
+
+func (b *broker) saveLeasesLocked() {
+	disk := make(map[string][]string, len(b.leases))
+	for podID, set := range b.leases {
+		if len(set) == 0 {
+			continue
+		}
+		clients := make([]string, 0, len(set))
+		for c := range set {
+			clients = append(clients, c)
+		}
+		sort.Strings(clients)
+		disk[podID] = clients
+	}
+	data, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = toolbus.AtomicWriteFile(b.leasesPath, data, 0o644)
 }
 
 func (b *broker) run() error {
@@ -140,10 +213,12 @@ func (b *broker) run() error {
 		log.Printf("tool-broker: warn chmod socket: %v", err)
 	}
 
+	b.reconcileOnStart()
 	if err := b.register(); err != nil {
 		_ = ln.Close()
 		return fmt.Errorf("register: %w", err)
 	}
+	b.loadLeases()
 
 	lazyCount := 0
 	for _, p := range b.cfg.Pods {
@@ -154,19 +229,17 @@ func (b *broker) run() error {
 	log.Printf("tool-broker: ready on %s (project=%s, whitelisted_pods=%d, lazy_pods=%d, max_active=%d, idle_timeout=%ds)",
 		b.socketPath, b.cfg.Project, len(b.cfg.Pods), lazyCount, b.cfg.MaxActivePods, b.cfg.IdleTimeoutSec)
 
-	if b.hasAnyIdleTimeout() {
-		b.wg.Add(1)
-		go func() {
-			defer b.wg.Done()
-			b.idleReaperLoop()
-		}()
-	}
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.idleReaperLoop()
+	}()
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		sig := <-sigCh
-		log.Printf("tool-broker: received %s, cleaning up managed pods", sig)
+		log.Printf("tool-broker: received %s, shutting down", sig)
 		b.cancel()
 		_ = ln.Close()
 	}()
@@ -187,9 +260,8 @@ func (b *broker) run() error {
 		}(conn)
 	}
 
-	b.cleanupManagedContainers()
-	b.deregister()
-
+	// Wait for in-flight mount/unmount handlers & reaper to finish BEFORE cleanup/deregister
+	// so no racing handler can create an orphan container after shutdown begins.
 	done := make(chan struct{})
 	go func() {
 		b.wg.Wait()
@@ -198,8 +270,59 @@ func (b *broker) run() error {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
+		log.Printf("tool-broker: shutdown wait timed out")
 	}
+
+	if b.cleanupOnExit {
+		b.cleanupManagedContainers()
+	}
+	b.deregister()
 	return nil
+}
+
+// reconcileOnStart removes stale registry/socket/activity files from crashed or previously torn-down pods
+// (e.g. after SIGKILL or `tooldock down` without `-v`) and removes exited broker-managed containers.
+func (b *broker) reconcileOnStart() {
+	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+	defer cancel()
+
+	// 1. Clean up exited/dead managed containers left over from crashes.
+	if containers, err := b.docker.ListManagedContainers(ctx, b.cfg.Project); err == nil {
+		for _, c := range containers {
+			if c.State == "running" {
+				continue
+			}
+			podID := c.Labels["tooldock.pod"]
+			log.Printf("tool-broker: reconciling dead managed container %s (pod=%s, state=%s)",
+				c.ID[:min(12, len(c.ID))], podID, c.State)
+			_ = b.docker.RemoveContainer(ctx, c.ID, true)
+			if podID != "" {
+				b.purgePodFiles(podID)
+			}
+		}
+	}
+
+	// 2. Clean up any registry entries whose Unix socket is dead (e.g. SIGKILL / volume reuse).
+	// Do NOT sync catalog/shims yet; b.register() runs immediately next and performs the authoritative sync.
+	entries, err := toolbus.LoadRegistryEntries(b.cfg.SocketDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Pod == brokerPodID {
+			continue
+		}
+		if !toolbus.IsSocketAlive(e.Socket) {
+			log.Printf("tool-broker: purging stale dead registry entry %q (%s)", e.Pod, e.Socket)
+			b.purgePodFiles(e.Pod)
+		}
+	}
+}
+
+func (b *broker) purgePodFiles(instancePodID string) {
+	_ = os.Remove(filepath.Join(b.cfg.SocketDir, instancePodID+".sock"))
+	_ = os.Remove(filepath.Join(b.cfg.SocketDir, "activity", instancePodID+".json"))
+	_ = os.Remove(filepath.Join(b.cfg.SocketDir, "registry", instancePodID+".json"))
 }
 
 func (b *broker) register() error {
@@ -277,26 +400,28 @@ func (b *broker) syncBusLocked() error {
 	for _, w := range warnings {
 		log.Printf("tool-broker: %s", w)
 	}
-	catBytes, err := json.MarshalIndent(cat, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := toolbus.AtomicWriteFile(filepath.Join(b.cfg.SocketDir, "catalog.json"), catBytes, 0o644); err != nil {
-		return err
-	}
 	harnessSlug := toolbus.ArchSlug(b.cfg.HarnessArch)
 	shimSrc := filepath.Join(b.cfg.ToolbusRoot, "arch", harnessSlug, "tool-shim")
 	if _, err := os.Stat(shimSrc); err != nil {
 		shimSrc = filepath.Join(b.cfg.ToolbusRoot, "bin", "tool-shim")
 	}
-	return toolbus.SyncShimsDir(b.cfg.ShimDir, shimSrc, routes)
+	if err := toolbus.SyncShimsDir(b.cfg.ShimDir, shimSrc, routes); err != nil {
+		return err
+	}
+	catBytes, err := json.MarshalIndent(cat, "", "  ")
+	if err != nil {
+		return err
+	}
+	return toolbus.AtomicWriteFile(filepath.Join(b.cfg.SocketDir, "catalog.json"), catBytes, 0o644)
 }
 
 func (b *broker) handleConn(conn *net.UnixConn) {
 	defer conn.Close()
 
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var req protocol.ExecRequest
 	fds, _, err := toolbus.RecvMsgWithFDs(conn, &req)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			_ = toolbus.SendMsgWithFDs(conn, protocol.ControlMsg{Type: "error", Message: err.Error()})
@@ -457,14 +582,17 @@ func (b *broker) cmdAvailable(args []string, clientID string, stdout, stderr io.
 
 func (b *broker) cmdMount(args []string, clientID string, stdout, stderr io.Writer) int {
 	quiet := false
+	noLease := false
 	var podIDs []string
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(stdout, "Usage: tooldock-mount [--quiet] <pod> [pod2 ...]")
+			fmt.Fprintln(stdout, "Usage: tooldock-mount [--quiet] [--no-lease] <pod> [pod2 ...]")
 			return 0
 		case "-q", "--quiet":
 			quiet = true
+		case "--no-lease":
+			noLease = true
 		default:
 			if s := strings.TrimSpace(a); s != "" {
 				podIDs = append(podIDs, s)
@@ -472,7 +600,7 @@ func (b *broker) cmdMount(args []string, clientID string, stdout, stderr io.Writ
 		}
 	}
 	if len(podIDs) == 0 {
-		fmt.Fprintln(stderr, "Usage: tooldock-mount [--quiet] <pod> [pod2 ...]")
+		fmt.Fprintln(stderr, "Usage: tooldock-mount [--quiet] [--no-lease] <pod> [pod2 ...]")
 		return 2
 	}
 
@@ -481,16 +609,13 @@ func (b *broker) cmdMount(args []string, clientID string, stdout, stderr io.Writ
 		out = io.Discard
 	}
 
-	b.opMu.Lock()
-	defer b.opMu.Unlock()
-
 	for _, podID := range podIDs {
 		spec, ok := b.cfg.Pods[podID]
 		if !ok {
 			fmt.Fprintf(stderr, "tooldock-mount: pod %q is not in whitelist (run tooldock-available to inspect allowed pods)\n", podID)
 			return 1
 		}
-		if err := b.mountPodLocked(spec, clientID, out); err != nil {
+		if err := b.mountPod(spec, clientID, !noLease, out); err != nil {
 			fmt.Fprintf(stderr, "tooldock-mount: pod %q failed: %v\n", podID, err)
 			return 1
 		}
@@ -498,14 +623,19 @@ func (b *broker) cmdMount(args []string, clientID string, stdout, stderr io.Writ
 	return 0
 }
 
-func (b *broker) addLeaseLocked(podID, clientID string) {
+func (b *broker) addLease(podID, clientID string) {
+	b.leasesMu.Lock()
+	defer b.leasesMu.Unlock()
 	if b.leases[podID] == nil {
 		b.leases[podID] = make(map[string]bool)
 	}
 	b.leases[podID][clientID] = true
+	b.saveLeasesLocked()
 }
 
-func (b *broker) releaseLeaseLocked(podID, clientID string) []string {
+func (b *broker) releaseLease(podID, clientID string) []string {
+	b.leasesMu.Lock()
+	defer b.leasesMu.Unlock()
 	if b.leases[podID] != nil {
 		delete(b.leases[podID], clientID)
 	}
@@ -514,10 +644,18 @@ func (b *broker) releaseLeaseLocked(podID, clientID string) []string {
 		remaining = append(remaining, cid)
 	}
 	sort.Strings(remaining)
+	b.saveLeasesLocked()
 	return remaining
 }
 
-func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, clientID string, stdout io.Writer) error {
+func (b *broker) clearLease(podID string) {
+	b.leasesMu.Lock()
+	defer b.leasesMu.Unlock()
+	delete(b.leases, podID)
+	b.saveLeasesLocked()
+}
+
+func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireLease bool, stdout io.Writer) error {
 	isExclusive := spec.Sharing == "exclusive"
 	instancePodID := spec.Pod
 	containerName := spec.ContainerName
@@ -535,16 +673,41 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, clientID string, st
 		)
 	}
 
+	mu := b.podMutex(instancePodID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sockPath := filepath.Join(b.cfg.SocketDir, instancePodID+".sock")
 	active := b.activePodSet()
 	if active[instancePodID] {
-		if !isExclusive {
-			b.addLeaseLocked(spec.Pod, clientID)
+		if toolbus.IsSocketAlive(sockPath) {
+			if !isExclusive && acquireLease {
+				b.addLease(spec.Pod, clientID)
+			}
+			fmt.Fprintf(stdout, "already mounted: %s\n", spec.Pod)
+			return nil
 		}
-		fmt.Fprintf(stdout, "already mounted: %s\n", spec.Pod)
-		return nil
+		// Stale dead registration (e.g. SIGKILL / OOM): purge before recreating.
+		log.Printf("tool-broker: pod %q socket is dead, purging stale state before remount", instancePodID)
+		b.purgePodFiles(instancePodID)
+		delete(active, instancePodID)
 	}
-	if b.cfg.MaxActivePods > 0 && len(active) >= b.cfg.MaxActivePods {
-		return fmt.Errorf("max_active_pods limit (%d) reached; unmount an unused pod first", b.cfg.MaxActivePods)
+
+	// Reserve a concurrency-safe quota slot before launching a new container.
+	if b.cfg.MaxActivePods > 0 {
+		b.quotaMu.Lock()
+		liveCount := len(b.activePodSet())
+		if liveCount+b.inFlightMounts >= b.cfg.MaxActivePods {
+			b.quotaMu.Unlock()
+			return fmt.Errorf("max_active_pods limit (%d) reached; unmount an unused pod first", b.cfg.MaxActivePods)
+		}
+		b.inFlightMounts++
+		b.quotaMu.Unlock()
+		defer func() {
+			b.quotaMu.Lock()
+			b.inFlightMounts--
+			b.quotaMu.Unlock()
+		}()
 	}
 
 	ctx, cancel := context.WithTimeout(b.ctx, time.Duration(b.cfg.MountTimeoutSec)*time.Second)
@@ -563,13 +726,14 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, clientID string, st
 			if err := b.waitForPodRegistered(ctx, instancePodID, existing.ID); err != nil {
 				return err
 			}
-			if !isExclusive {
-				b.addLeaseLocked(spec.Pod, clientID)
+			if !isExclusive && acquireLease {
+				b.addLease(spec.Pod, clientID)
 			}
 			fmt.Fprintf(stdout, "mounted: %s (%s)\n", spec.Pod, exportNamesSummary(spec.Exports))
 			return nil
 		}
 		_ = b.docker.RemoveContainer(ctx, existing.ID, true)
+		b.purgePodFiles(instancePodID)
 	}
 
 	mounts := make([]dockerapi.Mount, 0, len(spec.Mounts))
@@ -630,14 +794,16 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, clientID string, st
 	if err := b.waitForPodRegistered(ctx, instancePodID, containerID); err != nil {
 		logs := b.docker.ContainerLogsTail(context.Background(), containerID, 30)
 		_ = b.docker.RemoveContainer(context.Background(), containerID, true)
+		b.purgePodFiles(instancePodID)
+		_ = toolbus.WithFileLock(b.lockPath, func() error { return b.syncBusLocked() })
 		if logs != "" {
 			return fmt.Errorf("%w\ncontainer logs:\n%s", err, logs)
 		}
 		return err
 	}
 
-	if !isExclusive {
-		b.addLeaseLocked(spec.Pod, clientID)
+	if !isExclusive && acquireLease {
+		b.addLease(spec.Pod, clientID)
 	}
 	fmt.Fprintf(stdout, "mounted: %s (%s)\n", spec.Pod, exportNamesSummary(spec.Exports))
 	return nil
@@ -647,12 +813,15 @@ func (b *broker) waitForPodRegistered(ctx context.Context, podID, containerID st
 	regFile := filepath.Join(b.cfg.SocketDir, "registry", podID+".json")
 	sockFile := filepath.Join(b.cfg.SocketDir, podID+".sock")
 
-	ticker := time.NewTicker(200 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		if _, err1 := os.Stat(regFile); err1 == nil {
-			if _, err2 := os.Stat(sockFile); err2 == nil {
+			if toolbus.IsSocketAlive(sockFile) {
+				// Acquire/release bus flock as a barrier guaranteeing tool-agent finished
+				// SyncShimsDir & catalog.json before returning ready to the caller.
+				_ = toolbus.WithFileLock(b.lockPath, func() error { return nil })
 				return nil
 			}
 		}
@@ -693,16 +862,13 @@ func (b *broker) cmdUnmount(args []string, clientID string, stdout, stderr io.Wr
 		return 2
 	}
 
-	b.opMu.Lock()
-	defer b.opMu.Unlock()
-
 	for _, podID := range podIDs {
 		spec, ok := b.cfg.Pods[podID]
 		if !ok {
 			fmt.Fprintf(stderr, "tooldock-unmount: pod %q is not in whitelist\n", podID)
 			return 1
 		}
-		if err := b.unmountPodLocked(spec, clientID, force, stdout); err != nil {
+		if err := b.unmountPod(spec, clientID, force, stdout); err != nil {
 			fmt.Fprintf(stderr, "tooldock-unmount: pod %q failed: %v\n", podID, err)
 			return 1
 		}
@@ -710,15 +876,21 @@ func (b *broker) cmdUnmount(args []string, clientID string, stdout, stderr io.Wr
 	return 0
 }
 
-func (b *broker) unmountPodLocked(spec protocol.BrokerPodSpec, clientID string, force bool, stdout io.Writer) error {
+func (b *broker) unmountPod(spec protocol.BrokerPodSpec, clientID string, force bool, stdout io.Writer) error {
 	isExclusive := spec.Sharing == "exclusive"
 	instancePodID := spec.Pod
 	containerName := spec.ContainerName
 	if isExclusive {
 		instancePodID = toolbus.ExclusivePodID(spec.Pod, clientID)
 		containerName = spec.ContainerName + "-" + clientID
-	} else if !force {
-		remaining := b.releaseLeaseLocked(spec.Pod, clientID)
+	}
+
+	mu := b.podMutex(instancePodID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !isExclusive && !force {
+		remaining := b.releaseLease(spec.Pod, clientID)
 		if len(remaining) > 0 {
 			fmt.Fprintf(stdout, "released lease: %s (still held by: %s)\n", spec.Pod, strings.Join(remaining, ", "))
 			return nil
@@ -726,7 +898,7 @@ func (b *broker) unmountPodLocked(spec protocol.BrokerPodSpec, clientID string, 
 	}
 
 	if !isExclusive {
-		delete(b.leases, spec.Pod)
+		b.clearLease(spec.Pod)
 	}
 
 	return b.stopManagedPodLocked(spec.Pod, instancePodID, containerName, stdout)
@@ -814,9 +986,6 @@ type podActivity struct {
 }
 
 func (b *broker) reapIdlePods() {
-	b.opMu.Lock()
-	defer b.opMu.Unlock()
-
 	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 	containers, err := b.docker.ListManagedContainers(ctx, b.cfg.Project)
 	cancel()
@@ -826,9 +995,6 @@ func (b *broker) reapIdlePods() {
 
 	now := time.Now()
 	for _, c := range containers {
-		if c.State != "running" {
-			continue
-		}
 		instancePodID := c.Labels["tooldock.pod"]
 		basePod := c.Labels["tooldock.base_pod"]
 		if basePod == "" {
@@ -838,21 +1004,40 @@ func (b *broker) reapIdlePods() {
 		if !ok {
 			continue
 		}
+
+		// Clean up dead/crashed (SIGKILL / OOM) managed containers immediately.
+		if c.State != "running" {
+			mu := b.podMutex(instancePodID)
+			if !mu.TryLock() {
+				continue
+			}
+			log.Printf("tool-broker: cleaning dead managed pod %q (instance=%s, state=%s)", basePod, instancePodID, c.State)
+			_ = b.docker.RemoveContainer(context.Background(), c.ID, true)
+			if c.Labels["tooldock.client"] == "" {
+				b.clearLease(basePod)
+			}
+			b.purgePodFiles(instancePodID)
+			_ = toolbus.WithFileLock(b.lockPath, func() error { return b.syncBusLocked() })
+			mu.Unlock()
+			continue
+		}
+
 		timeoutSec := b.effectiveIdleTimeout(spec)
 		if timeoutSec <= 0 {
 			continue
 		}
 
-		active, lastUsed := b.readPodActivity(instancePodID)
-		if active > 0 {
+		mu := b.podMutex(instancePodID)
+		if !mu.TryLock() {
 			continue
 		}
-		if now.Sub(lastUsed) >= time.Duration(timeoutSec)*time.Second {
+		active, lastUsed := b.readPodActivity(instancePodID)
+		if active == 0 && now.Sub(lastUsed) >= time.Duration(timeoutSec)*time.Second {
 			containerName := spec.ContainerName
 			if cid := c.Labels["tooldock.client"]; cid != "" {
 				containerName = spec.ContainerName + "-" + cid
 			} else {
-				delete(b.leases, basePod)
+				b.clearLease(basePod)
 			}
 			log.Printf("tool-broker: idle-reaping pod %q (instance=%s, idle=%.1fs >= %ds)",
 				basePod, instancePodID, now.Sub(lastUsed).Seconds(), timeoutSec)
@@ -860,6 +1045,7 @@ func (b *broker) reapIdlePods() {
 				log.Printf("tool-broker: idle-reap pod %q failed: %v", instancePodID, err)
 			}
 		}
+		mu.Unlock()
 	}
 }
 
@@ -879,6 +1065,7 @@ func (b *broker) readPodActivity(podID string) (int64, time.Time) {
 }
 
 func (b *broker) cleanupManagedContainers() {
+	_ = os.Remove(b.leasesPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	list, err := b.docker.ListManagedContainers(ctx, b.cfg.Project)
@@ -901,6 +1088,9 @@ func (b *broker) activePodSet() map[string]bool {
 	out := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		if e.Pod == brokerPodID {
+			continue
+		}
+		if !toolbus.IsSocketAlive(e.Socket) {
 			continue
 		}
 		out[e.Pod] = true

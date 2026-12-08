@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"syscall"
 )
@@ -67,6 +68,9 @@ func RecvMsgWithFDs(conn *net.UnixConn, dst any) ([]int, []byte, error) {
 		}
 		if n == 0 {
 			closeAll(fds)
+			if len(acc) == 0 {
+				return nil, nil, io.EOF
+			}
 			return nil, nil, fmt.Errorf("unexpected EOF during handshake")
 		}
 		acc = append(acc, buf[:n]...)

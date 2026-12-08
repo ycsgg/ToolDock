@@ -24,6 +24,7 @@ type ExportSpec struct {
 	Bin         string            `yaml:"bin" json:"bin"`
 	PrependArgs []string          `yaml:"prepend_args,omitempty" json:"prepend_args,omitempty"`
 	Env         map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	TimeoutSec  int               `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
 	Summary     string            `yaml:"summary,omitempty" json:"summary,omitempty"`
 }
 
@@ -40,6 +41,9 @@ type PodConfig struct {
 	WorkspacePath  string       `json:"workspace_path"`
 	ConflictPolicy string       `json:"conflict_policy"`
 	MaxHops        int          `json:"max_hops"`
+	ExecTimeoutSec int          `json:"exec_timeout_sec,omitempty"`
+	RunAsUID       *int         `json:"run_as_uid,omitempty"`
+	RunAsGID       *int         `json:"run_as_gid,omitempty"`
 	ForwardEnv     []string     `json:"forward_env,omitempty"`
 	EnvSteps       []EnvOps     `json:"env_steps,omitempty"`
 	Daemons        []DaemonSpec `json:"daemons,omitempty"`
@@ -139,16 +143,17 @@ type Catalog struct {
 
 // ExecRequest is the first JSON line sent from tool-shim to tool-agent over the Unix socket.
 type ExecRequest struct {
-	Command   string            `json:"command"`
-	ClientID  string            `json:"client_id,omitempty"`
-	RawExec   bool              `json:"raw_exec,omitempty"`
-	Args      []string          `json:"args,omitempty"`
-	Cwd       string            `json:"cwd,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	IsTTY     bool              `json:"is_tty,omitempty"`
-	Cols      uint16            `json:"cols,omitempty"`
-	Rows      uint16            `json:"rows,omitempty"`
-	UseFDPass bool              `json:"use_fd_pass,omitempty"`
+	Command    string            `json:"command"`
+	ClientID   string            `json:"client_id,omitempty"`
+	RawExec    bool              `json:"raw_exec,omitempty"`
+	Args       []string          `json:"args,omitempty"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	IsTTY      bool              `json:"is_tty,omitempty"`
+	Cols       uint16            `json:"cols,omitempty"`
+	Rows       uint16            `json:"rows,omitempty"`
+	UseFDPass  bool              `json:"use_fd_pass,omitempty"`
 }
 
 // ControlMsg carries bidirectional control frames after the handshake.

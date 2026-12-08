@@ -79,7 +79,12 @@ fi
 pass "All 4 pods registered on ToolBus"
 
 echo "==> 4. Verify live discovery & login-shell PATH persistence (/etc/profile.d/tooldock.sh)"
-login_which="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'command -v toolrun')"
+if ! login_which="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'command -v toolrun' 2>&1)"; then
+  echo "--- DIAGNOSTICS (verify.sh check 4 failed: $login_which) ---" >&2
+  docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'echo "PATH=$PATH"; ls -la /etc/profile.d /opt/tool-shims/bin /run/toolbus /run/toolbus/registry; cat /etc/profile.d/tooldock.sh 2>&1' >&2 || true
+  docker compose -f "$COMPOSE_FILE" logs >&2 || true
+  fail "Login shell (sh -lc) could not find toolrun"
+fi
 assert_eq "$login_which" "/opt/tool-shims/bin/toolrun" "Login shell (sh -lc) preserves /opt/tool-shims/bin on PATH"
 list_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness toolrun --list)"
 assert_contains "$list_out" "alpha-transform" "toolrun --list shows alpha-transform"
