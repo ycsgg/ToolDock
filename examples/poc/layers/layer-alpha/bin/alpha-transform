@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+. /opt/layers/base/lib/base.sh
+
+prefix="[alpha:${ALPHA_PREFIX:-none}:$(base_tag)]"
+if [ "$#" -gt 0 ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    upper="$(printf '%s' "$line" | base_upper)"
+    printf '%s %s\n' "$prefix" "$upper"
+  done < "$1"
+else
+  while IFS= read -r line || [ -n "$line" ]; do
+    upper="$(printf '%s' "$line" | base_upper)"
+    printf '%s %s\n' "$prefix" "$upper"
+  done
+fi

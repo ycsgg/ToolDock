@@ -1,0 +1,9 @@
+.env
+.DS_Store
+/bin/
+*.generated.yml
+.tooldock/
+examples/poc/generated/
+examples/poc/workspace/
+examples/real-tools/generated/
+examples/real-tools/workspace/

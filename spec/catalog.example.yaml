@@ -1,0 +1,84 @@
+# Example: declaring a multi-layer, multi-arch stack purely via config + OCI images.
+# ToolDock itself knows nothing about specific languages or tools; everything is
+# expressed via generic DAG `layers` (read-only OCI image volumes) and `pods`.
+version: 1
+project: example-stack
+
+workspace:
+  mount_path: /workspace
+
+toolbus:
+  image: tooldock/toolbus:local
+  socket_dir: /run/toolbus
+  shim_dir: /opt/tool-shims/bin
+  conflict_policy: error
+  max_hops: 8
+
+layers:
+  runtime-a:
+    image: registry.example.com/layers/runtime-a:latest
+    mount_target: /opt/layers/runtime-a
+    env:
+      prepend:
+        PATH: /opt/layers/runtime-a/bin
+
+  runtime-b:
+    image: registry.example.com/layers/runtime-b:latest
+    mount_target: /opt/layers/runtime-b
+    env:
+      set:
+        RUNTIME_B_HOME: /opt/layers/runtime-b
+      prepend:
+        PATH: /opt/layers/runtime-b/bin
+
+  toolkit-x:
+    image: registry.example.com/layers/toolkit-x:latest
+    mount_target: /opt/layers/toolkit-x
+    requires: [runtime-a]
+    env:
+      prepend:
+        PATH: /opt/layers/toolkit-x/bin
+
+  toolkit-y:
+    image: registry.example.com/layers/toolkit-y:latest
+    mount_target: /opt/layers/toolkit-y
+    requires: [runtime-a, runtime-b]
+    env:
+      prepend:
+        PATH: /opt/layers/toolkit-y/bin
+
+pods:
+  general:
+    image: debian:bookworm-slim
+    requires: [toolkit-x, toolkit-y]
+    exports:
+      - name: tool-x
+        bin: /opt/layers/toolkit-x/bin/tool-x
+        summary: "Example CLI tool provided by toolkit-x"
+      - name: tool-y
+        bin: /opt/layers/toolkit-y/bin/tool-y
+        summary: "Example CLI tool combining runtime-a and runtime-b"
+
+  x86-isolated:
+    image: ubuntu:24.04
+    platform: linux/amd64
+    cap_add: [SYS_PTRACE]
+    security_opt: ["seccomp:unconfined"]
+    exports:
+      - name: x86-runner
+        bin: /usr/bin/env
+        summary: "Isolated linux/amd64 execution pod"
+
+  stateful-worker:
+    image: alpine:3.21
+    shm_size: 1gb
+    daemons:
+      - name: worker-daemon
+        cmd: ["/usr/local/bin/worker-daemon"]
+        restart: on-failure
+        ready_cmd: ["/usr/local/bin/worker-cli", "ping"]
+        ready_timeout_sec: 15
+    exports:
+      - name: worker-cli
+        bin: /usr/local/bin/worker-cli
+        summary: "CLI client talking to stateful daemon inside stateful-worker pod"

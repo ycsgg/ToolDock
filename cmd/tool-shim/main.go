@@ -1,0 +1,362 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/term"
+
+	"github.com/tooldock/tooldock/internal/protocol"
+	"github.com/tooldock/tooldock/internal/toolbus"
+)
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	socketDir := os.Getenv("TOOLBUS_SOCKET_DIR")
+	if socketDir == "" {
+		socketDir = "/run/toolbus"
+	}
+
+	invoked := filepath.Base(os.Args[0])
+	args := os.Args[1:]
+
+	entries, err := toolbus.LoadRegistryEntries(socketDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tool-shim: load registry from %s: %v\n", socketDir, err)
+		return 126
+	}
+
+	var targetPod string
+	var cmdName string
+	var cmdArgs []string
+	var rawExec bool
+
+	if invoked == "toolrun" || invoked == "tool-shim" {
+		if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+			printUsage()
+			return 0
+		}
+		if args[0] == "--list" {
+			printList(entries)
+			return 0
+		}
+		if args[0] == "--catalog" {
+			cat, _, _ := toolbus.BuildCatalog(entries, "first")
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(cat)
+			return 0
+		}
+		if len(args) < 2 {
+			fmt.Fprintf(os.Stderr, "toolrun: expected <pod> <command> [args...]\n")
+			return 2
+		}
+		targetPod = args[0]
+		cmdName = args[1]
+		cmdArgs = args[2:]
+		rawExec = true
+	} else {
+		_, routes, _ := toolbus.BuildCatalog(entries, "first")
+		pod, ok := routes[invoked]
+		if !ok {
+			fmt.Fprintf(os.Stderr, "tool-shim: command %q is not currently registered on ToolBus (%s)\n", invoked, socketDir)
+			return 127
+		}
+		targetPod = pod
+		cmdName = invoked
+		cmdArgs = args
+		rawExec = false
+	}
+
+	var targetEntry *protocol.RegistryEntry
+	for i := range entries {
+		if entries[i].Pod == targetPod {
+			targetEntry = &entries[i]
+			break
+		}
+	}
+	if targetEntry == nil {
+		fmt.Fprintf(os.Stderr, "tool-shim: pod %q is not running or not registered in %s\n", targetPod, socketDir)
+		return 127
+	}
+
+	// Client-side loop & hop-limit check before dialing.
+	if err := checkClientChain(targetPod, targetEntry.MaxHops); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 125
+	}
+
+	return execRemote(targetEntry, cmdName, cmdArgs, rawExec)
+}
+
+func execRemote(entry *protocol.RegistryEntry, cmdName string, cmdArgs []string, rawExec bool) int {
+	addr := &net.UnixAddr{Name: entry.Socket, Net: "unix"}
+	conn, err := net.DialUnix("unix", nil, addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tool-shim: connect to pod %q (%s): %v\n", entry.Pod, entry.Socket, err)
+		return 126
+	}
+	defer conn.Close()
+
+	cwd, _ := os.Getwd()
+	isTTY := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+
+	req := protocol.ExecRequest{
+		Command:   cmdName,
+		RawExec:   rawExec,
+		Args:      cmdArgs,
+		Cwd:       cwd,
+		Env:       toolbus.FilterForwardEnv(os.Environ(), entry.ForwardEnv),
+		IsTTY:     isTTY,
+		UseFDPass: !isTTY,
+	}
+
+	if isTTY {
+		if cols, rows, err := term.GetSize(int(os.Stdin.Fd())); err == nil {
+			req.Cols = uint16(cols)
+			req.Rows = uint16(rows)
+		}
+		if err := toolbus.SendMsgWithFDs(conn, req); err != nil {
+			fmt.Fprintf(os.Stderr, "tool-shim: send tty request: %v\n", err)
+			return 126
+		}
+	} else {
+		fds, cleanup := validStdioFDs()
+		err := toolbus.SendMsgWithFDs(conn, req, fds...)
+		cleanup()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tool-shim: send fd-pass request: %v\n", err)
+			return 126
+		}
+	}
+
+	var firstMsg protocol.ControlMsg
+	recFDs, leftover, err := toolbus.RecvMsgWithFDs(conn, &firstMsg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tool-shim: read start response: %v\n", err)
+		return 126
+	}
+
+	if firstMsg.Type == "error" {
+		for _, fd := range recFDs {
+			_ = syscall.Close(fd)
+		}
+		fmt.Fprintf(os.Stderr, "tool-shim[%s]: %s\n", entry.Pod, firstMsg.Message)
+		return 126
+	}
+	if firstMsg.Type != "started" {
+		for _, fd := range recFDs {
+			_ = syscall.Close(fd)
+		}
+		fmt.Fprintf(os.Stderr, "tool-shim[%s]: unexpected response %q\n", entry.Pod, firstMsg.Type)
+		return 126
+	}
+
+	// Forward termination / interrupt signals to remote process group.
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	stopSig := make(chan struct{})
+	defer close(stopSig)
+	defer signal.Stop(sigCh)
+
+	go func() {
+		for {
+			select {
+			case <-stopSig:
+				return
+			case sig := <-sigCh:
+				_ = toolbus.SendMsgWithFDs(conn, protocol.ControlMsg{
+					Type:   "signal",
+					Signal: signalName(sig),
+				})
+			}
+		}
+	}()
+
+	// If TTY mode, attach local terminal raw mode to the received PTY master fd.
+	var ptyDone chan struct{}
+	if isTTY {
+		if len(recFDs) < 1 {
+			fmt.Fprintf(os.Stderr, "tool-shim[%s]: missing pty master fd\n", entry.Pod)
+			return 126
+		}
+		ptmx := os.NewFile(uintptr(recFDs[0]), "pty-master")
+		for _, extra := range recFDs[1:] {
+			_ = syscall.Close(extra)
+		}
+
+		oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
+		if err == nil {
+			defer func() { _ = term.Restore(int(os.Stdin.Fd()), oldState) }()
+		}
+
+		winchCh := make(chan os.Signal, 2)
+		signal.Notify(winchCh, syscall.SIGWINCH)
+		defer signal.Stop(winchCh)
+		go func() {
+			for {
+				select {
+				case <-stopSig:
+					return
+				case <-winchCh:
+					if cols, rows, err := term.GetSize(int(os.Stdin.Fd())); err == nil {
+						_ = toolbus.SendMsgWithFDs(conn, protocol.ControlMsg{
+							Type: "resize",
+							Cols: uint16(cols),
+							Rows: uint16(rows),
+						})
+					}
+				}
+			}
+		}()
+
+		go func() {
+			_, _ = io.Copy(ptmx, os.Stdin)
+		}()
+		ptyDone = make(chan struct{})
+		go func() {
+			defer close(ptyDone)
+			_, _ = io.Copy(os.Stdout, ptmx)
+			_ = ptmx.Close()
+		}()
+	} else {
+		for _, fd := range recFDs {
+			_ = syscall.Close(fd)
+		}
+	}
+
+	// Read control stream until exit or error.
+	reader := io.MultiReader(bytes.NewReader(leftover), conn)
+	scanner := bufio.NewScanner(reader)
+	exitCode := 126
+	for scanner.Scan() {
+		var msg protocol.ControlMsg
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		switch msg.Type {
+		case "exit":
+			exitCode = msg.Code
+			if ptyDone != nil {
+				select {
+				case <-ptyDone:
+				case <-time.After(300 * time.Millisecond):
+				}
+			}
+			return exitCode
+		case "error":
+			fmt.Fprintf(os.Stderr, "tool-shim[%s]: %s\n", entry.Pod, msg.Message)
+			return 126
+		}
+	}
+
+	if ptyDone != nil {
+		<-ptyDone
+	}
+	return exitCode
+}
+
+func validStdioFDs() ([]int, func()) {
+	fds := []int{int(os.Stdin.Fd()), int(os.Stdout.Fd()), int(os.Stderr.Fd())}
+	var opened []*os.File
+	for i, fd := range fds {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			flag := os.O_RDONLY
+			if i > 0 {
+				flag = os.O_WRONLY
+			}
+			if devNull, err := os.OpenFile(os.DevNull, flag, 0); err == nil {
+				fds[i] = int(devNull.Fd())
+				opened = append(opened, devNull)
+			}
+		}
+	}
+	return fds, func() {
+		for _, f := range opened {
+			_ = f.Close()
+		}
+	}
+}
+
+func checkClientChain(targetPod string, podMaxHops int) error {
+	chainRaw := os.Getenv("TOOLBUS_CHAIN")
+	if chainRaw == "" {
+		return nil
+	}
+	maxHops := podMaxHops
+	if envMax := os.Getenv("TOOLBUS_MAX_HOPS"); envMax != "" {
+		if n, err := strconv.Atoi(envMax); err == nil && n > 0 {
+			maxHops = n
+		}
+	}
+	if maxHops <= 0 {
+		maxHops = 8
+	}
+	parts := strings.Split(chainRaw, ",")
+	for _, p := range parts {
+		if p == targetPod {
+			return fmt.Errorf("toolbus: loop detected: %s -> %s", strings.Join(parts, " -> "), targetPod)
+		}
+	}
+	if len(parts) >= maxHops {
+		return fmt.Errorf("toolbus: max hops (%d) exceeded: %s -> %s", maxHops, strings.Join(parts, " -> "), targetPod)
+	}
+	return nil
+}
+
+func signalName(sig os.Signal) string {
+	switch sig {
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	case syscall.SIGQUIT:
+		return "SIGQUIT"
+	default:
+		return "SIGTERM"
+	}
+}
+
+func printUsage() {
+	fmt.Print(`toolrun - ToolDock transparent cross-container runner
+
+Usage:
+  toolrun <pod> <command> [args...]   Run command inside a specific ToolDock pod
+  toolrun --list                      List active pods and exported tools
+  toolrun --catalog                   Print live ToolBus catalog JSON
+`)
+}
+
+func printList(entries []protocol.RegistryEntry) {
+	if len(entries) == 0 {
+		fmt.Println("(no active ToolDock pods registered)")
+		return
+	}
+	for _, e := range entries {
+		fmt.Printf("pod %-14s (%s)\n", e.Pod, e.Platform)
+		for _, exp := range e.Exports {
+			if exp.Summary != "" {
+				fmt.Printf("  - %-18s %s\n", exp.Name, exp.Summary)
+			} else {
+				fmt.Printf("  - %s\n", exp.Name)
+			}
+		}
+	}
+}

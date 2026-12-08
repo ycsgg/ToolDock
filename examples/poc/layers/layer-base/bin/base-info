@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+. /opt/layers/base/lib/base.sh
+printf 'tag=%s order=%s arch=%s\n' "$(base_tag)" "${LAYER_ORDER:-none}" "$(uname -m)"

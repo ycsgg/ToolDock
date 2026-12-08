@@ -1,0 +1,146 @@
+version: 1
+project: tooldock-poc
+
+workspace:
+  host_path: ./workspace
+  mount_path: /workspace
+
+toolbus:
+  image: tooldock/toolbus:local
+  socket_dir: /run/toolbus
+  shim_dir: /opt/tool-shims/bin
+  conflict_policy: error
+  max_hops: 8
+  forward_env:
+    - ALLOWED_*
+
+# Diamond DAG of tiny read-only OCI image layers (no runtime/language assumptions)
+layers:
+  layer-base:
+    image: tooldock/poc-layer-base:local
+    mount_target: /opt/layers/base
+    env:
+      set:
+        LAYER_BASE_TAG: shared-base
+      prepend:
+        PATH: /opt/layers/base/bin
+        LAYER_ORDER: base
+
+  layer-alpha:
+    image: tooldock/poc-layer-alpha:local
+    mount_target: /opt/layers/alpha
+    requires: [layer-base]
+    env:
+      set:
+        ALPHA_PREFIX: A1
+      prepend:
+        PATH: /opt/layers/alpha/bin
+        LAYER_ORDER: alpha
+
+  layer-beta:
+    image: tooldock/poc-layer-beta:local
+    mount_target: /opt/layers/beta
+    requires: [layer-base]
+    env:
+      set:
+        BETA_WRAP: B2
+      prepend:
+        PATH: /opt/layers/beta/bin
+        LAYER_ORDER: beta
+
+# All pods use completely unmodified upstream alpine:3.21 images
+pods:
+  alpha:
+    image: alpine:3.21
+    requires: [layer-alpha]
+    exports:
+      - name: alpha-transform
+        bin: /opt/layers/alpha/bin/alpha-transform
+        summary: "Uppercase and prefix lines using shared layer-base library"
+      - name: base-info
+        bin: /opt/layers/base/bin/base-info
+        summary: "Inspect DAG layer env merge order and pod architecture"
+      - name: alpha-env-check
+        bin: /bin/sh
+        prepend_args: ["-c", "printf 'SECRET=%s ALLOWED=%s CHAIN=%s\\n' \"${HARNESS_SECRET_API_KEY:-}\" \"${ALLOWED_CUSTOM_VAR:-}\" \"${TOOLBUS_CHAIN:-}\""]
+        summary: "Verify allowlist env forwarding and secret isolation"
+      - name: alpha-exit
+        bin: /bin/sh
+        prepend_args: ["-c", "exit \"${1:-0}\"", "--"]
+        summary: "Exit with a specified status code"
+      - name: alpha-sleep
+        bin: /bin/sh
+        prepend_args: ["-c", "trap 'echo CAUGHT_INT; exit 130' INT; echo READY; sleep 30"]
+        summary: "Sleep and report SIGINT delivery"
+      - name: alpha-call-beta
+        bin: /bin/sh
+        prepend_args: ["-c", "printf 'from-alpha\\n' | beta-wrap"]
+        summary: "Cross-pod call from pod-alpha to pod-beta"
+      - name: alpha-loop
+        bin: /bin/sh
+        prepend_args: ["-c", "beta-call-alpha"]
+        summary: "Intentional pod-alpha -> pod-beta -> pod-alpha cycle for loop detection test"
+
+  beta:
+    image: alpine:3.21
+    requires: [layer-beta]
+    exports:
+      - name: beta-wrap
+        bin: /opt/layers/beta/bin/beta-wrap
+        summary: "Wrap lines in XML-like tags using layer-beta + shared layer-base"
+      - name: beta-call-alpha
+        bin: /bin/sh
+        prepend_args: ["-c", "printf 'from-beta\\n' | alpha-transform"]
+        summary: "Cross-pod call from pod-beta to pod-alpha"
+
+  amd64:
+    image: alpine:3.21
+    platform: linux/amd64
+    requires: [layer-base]
+    exports:
+      - name: x86-uname
+        bin: /bin/uname
+        prepend_args: ["-m"]
+        summary: "Run inside isolated linux/amd64 pod and print machine arch"
+      - name: x86-call-alpha
+        bin: /bin/sh
+        prepend_args: ["-c", "printf 'from-x86\\n' | alpha-transform"]
+        summary: "Cross-arch mesh call from linux/amd64 pod to arm64 pod-alpha"
+
+  daemon:
+    image: alpine:3.21
+    daemons:
+      - name: mem-counter
+        cmd:
+          - /bin/sh
+          - -c
+          - |
+            rm -f /tmp/counter.req /tmp/counter.resp /tmp/counter.ready
+            mkfifo /tmp/counter.req /tmp/counter.resp
+            count=0
+            touch /tmp/counter.ready
+            while true; do
+              if read -r op < /tmp/counter.req; then
+                case "$op" in
+                  inc) count=$((count + 1)); printf '%d\n' "$count" > /tmp/counter.resp ;;
+                  get) printf '%d\n' "$count" > /tmp/counter.resp ;;
+                  *)   printf 'err\n' > /tmp/counter.resp ;;
+                esac
+              fi
+            done
+        restart: always
+        ready_cmd: ["test", "-f", "/tmp/counter.ready"]
+        ready_timeout_sec: 10
+    exports:
+      - name: counter
+        bin: /bin/sh
+        prepend_args: ["-c", "printf '%s\\n' \"${1:-inc}\" > /tmp/counter.req; cat /tmp/counter.resp", "--"]
+        summary: "Query stateful in-memory counter daemon hosted in pod-daemon"
+
+# Completely unmodified blackbox Harness container
+harness:
+  image: alpine:3.21
+  command: ["sleep", "infinity"]
+  env:
+    HARNESS_SECRET_API_KEY: "super-secret-must-not-leak"
+    ALLOWED_CUSTOM_VAR: "allowed-value-ok"
