@@ -30,6 +30,8 @@ type ExportSpec struct {
 // PodConfig is rendered per-Pod by `tooldock render` and read by `tool-agent`.
 type PodConfig struct {
 	Pod            string       `json:"pod"`
+	BasePod        string       `json:"base_pod,omitempty"`
+	ClientID       string       `json:"client_id,omitempty"`
 	Platform       string       `json:"platform"`
 	HarnessArch    string       `json:"harness_arch"`
 	SocketDir      string       `json:"socket_dir"`
@@ -59,6 +61,7 @@ type BrokerPodSpec struct {
 	ServiceAlias   string            `json:"service_alias"`
 	Image          string            `json:"image"`
 	Platform       string            `json:"platform,omitempty"`
+	Sharing        string            `json:"sharing,omitempty"` // shared (default) | exclusive
 	Lazy           bool              `json:"lazy,omitempty"`
 	IdleTimeoutSec int               `json:"idle_timeout_sec,omitempty"`
 	Entrypoint     []string          `json:"entrypoint"`
@@ -93,6 +96,7 @@ type BrokerConfig struct {
 type LazyPodEntry struct {
 	Pod      string          `json:"pod"`
 	Platform string          `json:"platform,omitempty"`
+	Sharing  string          `json:"sharing,omitempty"` // shared | exclusive
 	Exports  []CatalogExport `json:"exports,omitempty"`
 }
 
@@ -113,7 +117,10 @@ type CatalogExport struct {
 // RegistryEntry is written by each running tool-agent into <socket_dir>/registry/<pod>.json.
 type RegistryEntry struct {
 	Pod        string          `json:"pod"`
-	Status     string          `json:"status,omitempty"` // running | lazy
+	BasePod    string          `json:"base_pod,omitempty"`
+	ClientID   string          `json:"client_id,omitempty"`
+	Sharing    string          `json:"sharing,omitempty"` // shared | exclusive
+	Status     string          `json:"status,omitempty"`  // running | lazy
 	Platform   string          `json:"platform"`
 	Socket     string          `json:"socket"`
 	StartedAt  string          `json:"started_at"`
@@ -133,6 +140,7 @@ type Catalog struct {
 // ExecRequest is the first JSON line sent from tool-shim to tool-agent over the Unix socket.
 type ExecRequest struct {
 	Command   string            `json:"command"`
+	ClientID  string            `json:"client_id,omitempty"`
 	RawExec   bool              `json:"raw_exec,omitempty"`
 	Args      []string          `json:"args,omitempty"`
 	Cwd       string            `json:"cwd,omitempty"`

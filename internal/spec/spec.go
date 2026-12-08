@@ -59,6 +59,7 @@ type LayerSpec struct {
 type PodSpec struct {
 	Image          string                `yaml:"image"`
 	Platform       string                `yaml:"platform,omitempty"`
+	Sharing        string                `yaml:"sharing,omitempty"` // shared (default) | exclusive
 	Autostart      *bool                 `yaml:"autostart,omitempty"`
 	Lazy           *bool                 `yaml:"lazy,omitempty"`
 	IdleTimeoutSec int                   `yaml:"idle_timeout_sec,omitempty"`
@@ -190,6 +191,9 @@ func (s *Stack) Validate() error {
 		pod := s.Pods[podID]
 		if strings.TrimSpace(pod.Image) == "" {
 			return fmt.Errorf("pod %q: image is required", podID)
+		}
+		if pod.Sharing != "" && pod.Sharing != "shared" && pod.Sharing != "exclusive" {
+			return fmt.Errorf("pod %q: sharing must be 'shared' or 'exclusive', got %q", podID, pod.Sharing)
 		}
 		if _, err := s.ResolvePodLayers(podID); err != nil {
 			return fmt.Errorf("pod %q: %w", podID, err)

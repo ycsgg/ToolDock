@@ -33,6 +33,7 @@ var DefaultForwardEnvPatterns = []string{
 	"TOOLBUS_CHAIN",
 	"TOOLBUS_MAX_HOPS",
 	"TOOLBUS_SOCKET_DIR",
+	"TOOLBUS_CLIENT_ID",
 }
 
 // ApplyEnvSteps applies ordered EnvOps onto a base environment map.
@@ -189,4 +190,36 @@ func ArchSlug(platform string) string {
 		return ""
 	}
 	return strings.ReplaceAll(p, "/", "-")
+}
+
+// SanitizeClientID produces a safe lowercase identifier for container names, sockets, and temp dirs.
+func SanitizeClientID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "default"
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+		default:
+			b.WriteRune('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "default"
+	}
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+// ExclusivePodID returns the per-client instance pod ID for an exclusive pod.
+func ExclusivePodID(basePod, clientID string) string {
+	return basePod + "--" + SanitizeClientID(clientID)
 }

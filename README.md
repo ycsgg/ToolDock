@@ -163,6 +163,9 @@ pods:
 
   stateful:
     image: myorg/pod-daemon:local
+    sharing: exclusive            # shared (default) | exclusive (per-agent isolated container)
+    lazy: true                    # optional per-pod transparent cold-start
+    idle_timeout_sec: 600         # optional per-pod idle auto-reclaim
     shm_size: 1gb
     daemons:
       - name: bg-service
@@ -284,7 +287,34 @@ ToolDock keeps the mounted tool list automatically synchronized whenever Pods st
 
 ---
 
-## 6. Hard Rules & Common Pitfalls for AI Agents
+## 6. Playbook D: Multi-Instance Sharing (1 Shared Tool Pool, N Concurrent Agents)
+
+Multiple independent Agent/Harness containers can share **one** ToolDock pool (`--no-harness --lazy --idle-timeout 600`) instead of spinning up N copies of heavy pods like `sage` or `re`:
+
+1. **Declare Pod sharing mode in `tooldock.yaml`**:
+   - `sharing: shared` *(default)* — stateless CLI Pods (`sage`, `re`, `crypto`, `web`, `pwn`, `net`, `ml`). All Agents share a **single container**; `tool-agent` isolates each client's `TMPDIR` (`/tmp/tooldock-<client-id>`) and process groups (`Setpgid: true`), and `tooldock-broker` tracks per-client mount leases so one Agent calling `tooldock-unmount` will not kill a shared Pod still held by another Agent.
+   - `sharing: exclusive` — stateful Daemon Pods (`browser`, `android`). `tool-broker` automatically instantiates an isolated per-client container (`<project>-dyn-<pod>-<client-id>`) and `tool-shim` routes transparently by `TOOLBUS_CLIENT_ID` without changing any command names.
+2. **Isolate workspaces via Shared Root + Per-Agent Subdir Mount (zero path rewriting)**:
+   - Shared ToolDock pool mounts `./workspaces -> /workspaces` (`workspace.mount_path: /workspaces`).
+   - Each Agent container mounts **only its own subdir** at the identical absolute path and sets `TOOLBUS_CLIENT_ID`:
+   ```bash
+   # Agent A
+   docker run --rm -it \
+     -w /workspaces/agent-a \
+     -e TOOLBUS_CLIENT_ID=agent-a \
+     -e TOOLBUS_SOCKET_DIR=/run/toolbus \
+     -e PATH=/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+     -v "$(pwd)/workspaces/agent-a:/workspaces/agent-a" \
+     -v my-stack-toolbus-bus:/run/toolbus \
+     -v my-stack-toolbus-shims:/opt/tool-shims/bin:ro \
+     -v "$(pwd)/.tooldock/tooldock-profile.sh:/etc/profile.d/tooldock.sh:ro" \
+     your-agent-harness:latest
+   ```
+   - Agent A's `cwd` (`/workspaces/agent-a`) maps 1:1 inside shared Pods while Agent A cannot see `/workspaces/agent-b` inside its own container.
+
+---
+
+## 7. Hard Rules & Common Pitfalls for AI Agents
 
 1. **NEVER mount `/var/run/docker.sock`** into the Harness or any Tool Pod. ToolBus operates purely over Unix Domain Sockets in `/run/toolbus`.
 2. **Never shadow system shell binaries** (`sh`, `bash`, `env`, `true`, `false`, `toolrun`, `tool-shim` are reserved). For multiple interpreters (e.g., multiple Python envs), export distinct names like `crypto-python`, `pwn-python`, or use `toolrun <pod> python3`.
@@ -299,7 +329,7 @@ ToolDock keeps the mounted tool list automatically synchronized whenever Pods st
 
 ---
 
-## 7. Repository Layout & Reference Examples
+## 8. Repository Layout & Reference Examples
 
 ```text
 ToolDock/

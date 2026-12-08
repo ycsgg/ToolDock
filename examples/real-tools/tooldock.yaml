@@ -118,9 +118,10 @@ pods:
         bin: /usr/bin/nmap
         summary: "nmap network scanner with NET_RAW/NET_ADMIN isolation"
 
-  # 5. Stateful Daemon Pod: supervised headless Chromium CDP
+  # 5. Stateful Daemon Pod: supervised headless Chromium CDP (exclusive per client in multi-agent pools)
   browser:
     image: tooldock/real-pod-browser:local
+    sharing: exclusive
     shm_size: 1gb
     daemons:
       - name: chromium-cdp

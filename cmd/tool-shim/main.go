@@ -30,6 +30,7 @@ func run() int {
 	if socketDir == "" {
 		socketDir = "/run/toolbus"
 	}
+	clientID := toolbus.SanitizeClientID(os.Getenv("TOOLBUS_CLIENT_ID"))
 
 	invoked := filepath.Base(os.Args[0])
 	args := os.Args[1:]
@@ -53,11 +54,12 @@ func run() int {
 		}
 		if args[0] == "--list" {
 			cat, _, _ := toolbus.BuildCatalogWithLazy(entries, lazy, "first")
-			printList(cat.Pods)
+			printList(filterPodsForClient(cat.Pods, clientID))
 			return 0
 		}
 		if args[0] == "--catalog" {
 			cat, _, _ := toolbus.BuildCatalogWithLazy(entries, lazy, "first")
+			cat.Pods = filterPodsForClient(cat.Pods, clientID)
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			_ = enc.Encode(cat)
@@ -84,8 +86,14 @@ func run() int {
 		rawExec = false
 	}
 
+	// Determine effective runtime pod ID (per-client instance when sharing == "exclusive").
+	effectivePod := targetPod
+	if isExclusivePod(entries, lazy, targetPod) {
+		effectivePod = toolbus.ExclusivePodID(targetPod, clientID)
+	}
+
 	// Client-side loop & hop-limit check before dialing or waking a lazy pod.
-	targetEntry := findEntry(entries, targetPod)
+	targetEntry := findEntry(entries, effectivePod)
 	maxHops := 8
 	if targetEntry != nil && targetEntry.MaxHops > 0 {
 		maxHops = targetEntry.MaxHops
@@ -95,10 +103,10 @@ func run() int {
 		return 125
 	}
 
-	// Cold path: if targetPod is not running yet but is advertised as lazy by tool-broker,
+	// Cold path: if effectivePod is not running yet but targetPod is advertised as lazy by tool-broker,
 	// transparently wake it via broker.sock (quietly, without touching stdout) and then direct-dial.
 	if targetEntry == nil && lazy != nil && isLazyPod(lazy, targetPod) {
-		if err := wakeLazyPod(lazy.BrokerSocket, targetPod); err != nil {
+		if err := wakeLazyPod(lazy.BrokerSocket, targetPod, clientID); err != nil {
 			fmt.Fprintf(os.Stderr, "tool-shim: cold-start pod %q failed: %v\n", targetPod, err)
 			return 126
 		}
@@ -107,7 +115,7 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "tool-shim: reload registry after cold-start: %v\n", err)
 			return 126
 		}
-		targetEntry = findEntry(entries, targetPod)
+		targetEntry = findEntry(entries, effectivePod)
 	}
 
 	if targetEntry == nil {
@@ -115,7 +123,7 @@ func run() int {
 		return 127
 	}
 
-	return execRemote(targetEntry, cmdName, cmdArgs, rawExec)
+	return execRemote(targetEntry, clientID, cmdName, cmdArgs, rawExec)
 }
 
 func findEntry(entries []protocol.RegistryEntry, pod string) *protocol.RegistryEntry {
@@ -136,8 +144,46 @@ func isLazyPod(m *protocol.LazyManifest, pod string) bool {
 	return false
 }
 
+func isExclusivePod(entries []protocol.RegistryEntry, m *protocol.LazyManifest, pod string) bool {
+	if m != nil {
+		for _, p := range m.Pods {
+			if p.Pod == pod && p.Sharing == "exclusive" {
+				return true
+			}
+		}
+	}
+	for _, e := range entries {
+		if (e.BasePod == pod || e.Pod == pod) && e.Sharing == "exclusive" {
+			return true
+		}
+	}
+	return false
+}
+
+// filterPodsForClient hides other clients' private exclusive instances and deduplicates
+// the lazy template entry when the current client's own exclusive instance is already running.
+func filterPodsForClient(pods []protocol.RegistryEntry, clientID string) []protocol.RegistryEntry {
+	ownExclusiveRunning := make(map[string]bool)
+	for _, p := range pods {
+		if p.ClientID == clientID && p.BasePod != "" {
+			ownExclusiveRunning[p.BasePod] = true
+		}
+	}
+	var out []protocol.RegistryEntry
+	for _, p := range pods {
+		if p.ClientID != "" && p.ClientID != clientID {
+			continue
+		}
+		if p.Status == "lazy" && p.Sharing == "exclusive" && ownExclusiveRunning[p.Pod] {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // wakeLazyPod asks tool-broker to mount targetPod quietly (stdout -> /dev/null so pipelines stay clean).
-func wakeLazyPod(brokerSocket, targetPod string) error {
+func wakeLazyPod(brokerSocket, targetPod, clientID string) error {
 	addr := &net.UnixAddr{Name: brokerSocket, Net: "unix"}
 	conn, err := net.DialUnix("unix", nil, addr)
 	if err != nil {
@@ -158,6 +204,7 @@ func wakeLazyPod(brokerSocket, targetPod string) error {
 
 	req := protocol.ExecRequest{
 		Command:   "tooldock-mount",
+		ClientID:  clientID,
 		Args:      []string{"--quiet", targetPod},
 		UseFDPass: true,
 	}
@@ -197,7 +244,7 @@ func wakeLazyPod(brokerSocket, targetPod string) error {
 	return fmt.Errorf("broker closed connection before mount completed")
 }
 
-func execRemote(entry *protocol.RegistryEntry, cmdName string, cmdArgs []string, rawExec bool) int {
+func execRemote(entry *protocol.RegistryEntry, clientID, cmdName string, cmdArgs []string, rawExec bool) int {
 	addr := &net.UnixAddr{Name: entry.Socket, Net: "unix"}
 	conn, err := net.DialUnix("unix", nil, addr)
 	if err != nil {
@@ -211,6 +258,7 @@ func execRemote(entry *protocol.RegistryEntry, cmdName string, cmdArgs []string,
 
 	req := protocol.ExecRequest{
 		Command:   cmdName,
+		ClientID:  clientID,
 		RawExec:   rawExec,
 		Args:      cmdArgs,
 		Cwd:       cwd,

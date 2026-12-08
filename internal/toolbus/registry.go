@@ -112,19 +112,26 @@ func BuildCatalogWithLazy(entries []protocol.RegistryEntry, lazy *protocol.LazyM
 	var warnings []string
 
 	for _, entry := range pods {
+		routePod := entry.Pod
+		if entry.BasePod != "" {
+			routePod = entry.BasePod
+		}
 		for _, exp := range entry.Exports {
 			if ReservedCommands[exp.Name] {
 				warnings = append(warnings, fmt.Sprintf("skip reserved command name %q from pod %q", exp.Name, entry.Pod))
 				continue
 			}
-			if existingPod, exists := routes[exp.Name]; exists && existingPod != entry.Pod {
-				warnings = append(warnings, fmt.Sprintf("command conflict %q between pod %q and %q (keeping %q)", exp.Name, existingPod, entry.Pod, existingPod))
+			if existingPod, exists := routes[exp.Name]; exists && existingPod != routePod {
+				warnings = append(warnings, fmt.Sprintf("command conflict %q between pod %q and %q (keeping %q)", exp.Name, existingPod, routePod, existingPod))
 				continue
 			}
-			routes[exp.Name] = entry.Pod
+			if _, exists := routes[exp.Name]; exists {
+				continue
+			}
+			routes[exp.Name] = routePod
 			cat.Tools = append(cat.Tools, protocol.CatalogExport{
 				Name:    exp.Name,
-				Pod:     entry.Pod,
+				Pod:     routePod,
 				Summary: exp.Summary,
 			})
 		}
@@ -132,16 +139,29 @@ func BuildCatalogWithLazy(entries []protocol.RegistryEntry, lazy *protocol.LazyM
 
 	if lazy != nil {
 		for _, lp := range lazy.Pods {
-			if runningPods[lp.Pod] {
+			if lp.Sharing != "exclusive" && runningPods[lp.Pod] {
 				continue
 			}
-			pods = append(pods, protocol.RegistryEntry{
-				Pod:      lp.Pod,
-				Status:   "lazy",
-				Platform: lp.Platform,
-				Socket:   lazy.BrokerSocket,
-				Exports:  lp.Exports,
-			})
+			if lp.Sharing != "exclusive" {
+				pods = append(pods, protocol.RegistryEntry{
+					Pod:      lp.Pod,
+					Sharing:  lp.Sharing,
+					Status:   "lazy",
+					Platform: lp.Platform,
+					Socket:   lazy.BrokerSocket,
+					Exports:  lp.Exports,
+				})
+			} else if !runningPods[lp.Pod] {
+				// Always keep base exclusive pod visible as lazy template so any new client can discover & wake its own instance.
+				pods = append(pods, protocol.RegistryEntry{
+					Pod:      lp.Pod,
+					Sharing:  "exclusive",
+					Status:   "lazy",
+					Platform: lp.Platform,
+					Socket:   lazy.BrokerSocket,
+					Exports:  lp.Exports,
+				})
+			}
 			for _, exp := range lp.Exports {
 				if ReservedCommands[exp.Name] {
 					continue

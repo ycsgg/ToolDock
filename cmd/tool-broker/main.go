@@ -58,6 +58,7 @@ type broker struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	opMu   sync.Mutex
+	leases map[string]map[string]bool // shared podID -> set of clientIDs
 }
 
 func main() {
@@ -119,6 +120,7 @@ func newBroker(cfg protocol.BrokerConfig) *broker {
 		lockPath:   filepath.Join(cfg.SocketDir, ".lock"),
 		ctx:        ctx,
 		cancel:     cancel,
+		leases:     make(map[string]map[string]bool),
 	}
 }
 
@@ -225,6 +227,7 @@ func (b *broker) register() error {
 		lazyPods = append(lazyPods, protocol.LazyPodEntry{
 			Pod:      p.Pod,
 			Platform: p.Platform,
+			Sharing:  p.Sharing,
 			Exports:  p.Exports,
 		})
 	}
@@ -353,19 +356,23 @@ func (b *broker) handleConn(conn *net.UnixConn) {
 		}
 	}
 
-	code := b.dispatch(req.Command, req.Args, stdout, stderr)
+	clientID := toolbus.SanitizeClientID(req.ClientID)
+	if req.ClientID == "" && req.Env["TOOLBUS_CLIENT_ID"] != "" {
+		clientID = toolbus.SanitizeClientID(req.Env["TOOLBUS_CLIENT_ID"])
+	}
+	code := b.dispatch(req.Command, req.Args, clientID, stdout, stderr)
 	cleanup()
 	_ = toolbus.SendMsgWithFDs(conn, protocol.ControlMsg{Type: "exit", Code: code})
 }
 
-func (b *broker) dispatch(cmd string, args []string, stdout, stderr io.Writer) int {
+func (b *broker) dispatch(cmd string, args []string, clientID string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "tooldock-available":
-		return b.cmdAvailable(args, stdout, stderr)
+		return b.cmdAvailable(args, clientID, stdout, stderr)
 	case "tooldock-mount":
-		return b.cmdMount(args, stdout, stderr)
+		return b.cmdMount(args, clientID, stdout, stderr)
 	case "tooldock-unmount":
-		return b.cmdUnmount(args, stdout, stderr)
+		return b.cmdUnmount(args, clientID, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "tool-broker: unknown command %q (allowed: tooldock-available, tooldock-mount, tooldock-unmount)\n", cmd)
 		return 127
@@ -374,13 +381,14 @@ func (b *broker) dispatch(cmd string, args []string, stdout, stderr io.Writer) i
 
 type availablePodInfo struct {
 	Pod      string                   `json:"pod"`
-	Status   string                   `json:"status"` // mounted | available
+	Status   string                   `json:"status"` // mounted | lazy | available
+	Sharing  string                   `json:"sharing,omitempty"`
 	Platform string                   `json:"platform,omitempty"`
 	Layers   []string                 `json:"layers,omitempty"`
 	Exports  []protocol.CatalogExport `json:"exports,omitempty"`
 }
 
-func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
+func (b *broker) cmdAvailable(args []string, clientID string, stdout, stderr io.Writer) int {
 	asJSON := false
 	for _, a := range args {
 		if a == "--json" {
@@ -396,8 +404,16 @@ func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
 	infos := make([]availablePodInfo, 0, len(podIDs))
 	for _, id := range podIDs {
 		spec := b.cfg.Pods[id]
+		sharing := spec.Sharing
+		if sharing == "" {
+			sharing = "shared"
+		}
+		checkID := id
+		if sharing == "exclusive" {
+			checkID = toolbus.ExclusivePodID(id, clientID)
+		}
 		status := "available"
-		if activeMap[id] {
+		if activeMap[checkID] {
 			status = "mounted"
 		} else if spec.Lazy {
 			status = "lazy"
@@ -405,6 +421,7 @@ func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
 		infos = append(infos, availablePodInfo{
 			Pod:      id,
 			Status:   status,
+			Sharing:  sharing,
 			Platform: spec.Platform,
 			Layers:   spec.Layers,
 			Exports:  spec.Exports,
@@ -426,7 +443,7 @@ func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	for _, info := range infos {
-		fmt.Fprintf(stdout, "pod %-14s [%-9s] (%s)\n", info.Pod, info.Status, info.Platform)
+		fmt.Fprintf(stdout, "pod %-14s [%-9s] (%s, %s)\n", info.Pod, info.Status, info.Sharing, info.Platform)
 		for _, exp := range info.Exports {
 			if exp.Summary != "" {
 				fmt.Fprintf(stdout, "  - %-18s %s\n", exp.Name, exp.Summary)
@@ -438,7 +455,7 @@ func (b *broker) cmdAvailable(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func (b *broker) cmdMount(args []string, stdout, stderr io.Writer) int {
+func (b *broker) cmdMount(args []string, clientID string, stdout, stderr io.Writer) int {
 	quiet := false
 	var podIDs []string
 	for _, a := range args {
@@ -473,7 +490,7 @@ func (b *broker) cmdMount(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "tooldock-mount: pod %q is not in whitelist (run tooldock-available to inspect allowed pods)\n", podID)
 			return 1
 		}
-		if err := b.mountPodLocked(spec, out); err != nil {
+		if err := b.mountPodLocked(spec, clientID, out); err != nil {
 			fmt.Fprintf(stderr, "tooldock-mount: pod %q failed: %v\n", podID, err)
 			return 1
 		}
@@ -481,9 +498,48 @@ func (b *broker) cmdMount(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) error {
+func (b *broker) addLeaseLocked(podID, clientID string) {
+	if b.leases[podID] == nil {
+		b.leases[podID] = make(map[string]bool)
+	}
+	b.leases[podID][clientID] = true
+}
+
+func (b *broker) releaseLeaseLocked(podID, clientID string) []string {
+	if b.leases[podID] != nil {
+		delete(b.leases[podID], clientID)
+	}
+	var remaining []string
+	for cid := range b.leases[podID] {
+		remaining = append(remaining, cid)
+	}
+	sort.Strings(remaining)
+	return remaining
+}
+
+func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, clientID string, stdout io.Writer) error {
+	isExclusive := spec.Sharing == "exclusive"
+	instancePodID := spec.Pod
+	containerName := spec.ContainerName
+	serviceAlias := spec.ServiceAlias
+	entrypoint := append([]string(nil), spec.Entrypoint...)
+
+	if isExclusive {
+		instancePodID = toolbus.ExclusivePodID(spec.Pod, clientID)
+		containerName = spec.ContainerName + "-" + clientID
+		serviceAlias = spec.ServiceAlias + "-" + clientID
+		entrypoint = append(entrypoint,
+			"--pod-id", instancePodID,
+			"--base-pod", spec.Pod,
+			"--client-id", clientID,
+		)
+	}
+
 	active := b.activePodSet()
-	if active[spec.Pod] {
+	if active[instancePodID] {
+		if !isExclusive {
+			b.addLeaseLocked(spec.Pod, clientID)
+		}
 		fmt.Fprintf(stdout, "already mounted: %s\n", spec.Pod)
 		return nil
 	}
@@ -495,18 +551,20 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) e
 	defer cancel()
 
 	// Check for an existing container with the same name.
-	existing, err := b.docker.InspectContainer(ctx, spec.ContainerName)
+	existing, err := b.docker.InspectContainer(ctx, containerName)
 	if err != nil {
 		return fmt.Errorf("inspect existing container: %w", err)
 	}
 	if existing != nil {
 		if !b.isManagedByMe(existing.Config.Labels) {
-			return fmt.Errorf("container %q already exists and is not managed by this broker", spec.ContainerName)
+			return fmt.Errorf("container %q already exists and is not managed by this broker", containerName)
 		}
 		if existing.State.Running {
-			// Container is running; just wait for its ToolBus registration.
-			if err := b.waitForPodRegistered(ctx, spec.Pod, existing.ID); err != nil {
+			if err := b.waitForPodRegistered(ctx, instancePodID, existing.ID); err != nil {
 				return err
+			}
+			if !isExclusive {
+				b.addLeaseLocked(spec.Pod, clientID)
 			}
 			fmt.Fprintf(stdout, "mounted: %s (%s)\n", spec.Pod, exportNamesSummary(spec.Exports))
 			return nil
@@ -524,15 +582,21 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) e
 		})
 	}
 
+	labels := map[string]string{
+		"tooldock.managed":  "true",
+		"tooldock.project":  b.cfg.Project,
+		"tooldock.pod":      instancePodID,
+		"tooldock.base_pod": spec.Pod,
+	}
+	if isExclusive {
+		labels["tooldock.client"] = clientID
+	}
+
 	createReq := dockerapi.CreateContainerRequest{
 		Image:      spec.Image,
-		Entrypoint: spec.Entrypoint,
+		Entrypoint: entrypoint,
 		WorkingDir: spec.WorkingDir,
-		Labels: map[string]string{
-			"tooldock.managed": "true",
-			"tooldock.project": b.cfg.Project,
-			"tooldock.pod":     spec.Pod,
-		},
+		Labels:     labels,
 		HostConfig: dockerapi.HostConfig{
 			Init:        true,
 			CapAdd:      spec.CapAdd,
@@ -545,16 +609,16 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) e
 
 	if spec.NetworkMode == "" && spec.ComposeNetwork != "" {
 		createReq.HostConfig.NetworkMode = spec.ComposeNetwork
-		aliases := []string{spec.ServiceAlias}
 		createReq.NetworkingConfig = &dockerapi.NetworkingConfig{
 			EndpointsConfig: map[string]dockerapi.EndpointSettings{
-				spec.ComposeNetwork: {Aliases: aliases},
+				spec.ComposeNetwork: {Aliases: []string{serviceAlias}},
 			},
 		}
 	}
 
-	log.Printf("tool-broker: mounting pod %q (image=%s, container=%s)", spec.Pod, spec.Image, spec.ContainerName)
-	containerID, err := b.docker.CreateContainer(ctx, spec.ContainerName, spec.Platform, createReq)
+	log.Printf("tool-broker: mounting pod %q (instance=%s, image=%s, container=%s, client=%s)",
+		spec.Pod, instancePodID, spec.Image, containerName, clientID)
+	containerID, err := b.docker.CreateContainer(ctx, containerName, spec.Platform, createReq)
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
@@ -563,7 +627,7 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) e
 		return fmt.Errorf("start container: %w", err)
 	}
 
-	if err := b.waitForPodRegistered(ctx, spec.Pod, containerID); err != nil {
+	if err := b.waitForPodRegistered(ctx, instancePodID, containerID); err != nil {
 		logs := b.docker.ContainerLogsTail(context.Background(), containerID, 30)
 		_ = b.docker.RemoveContainer(context.Background(), containerID, true)
 		if logs != "" {
@@ -572,6 +636,9 @@ func (b *broker) mountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) e
 		return err
 	}
 
+	if !isExclusive {
+		b.addLeaseLocked(spec.Pod, clientID)
+	}
 	fmt.Fprintf(stdout, "mounted: %s (%s)\n", spec.Pod, exportNamesSummary(spec.Exports))
 	return nil
 }
@@ -605,29 +672,37 @@ func (b *broker) waitForPodRegistered(ctx context.Context, podID, containerID st
 	}
 }
 
-func (b *broker) cmdUnmount(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(stdout, "Usage: tooldock-unmount <pod> [pod2 ...]")
-		if len(args) == 0 {
-			return 2
+func (b *broker) cmdUnmount(args []string, clientID string, stdout, stderr io.Writer) int {
+	force := false
+	var podIDs []string
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Fprintln(stdout, "Usage: tooldock-unmount [--force] <pod> [pod2 ...]")
+			return 0
+		case "-f", "--force":
+			force = true
+		default:
+			if s := strings.TrimSpace(a); s != "" {
+				podIDs = append(podIDs, s)
+			}
 		}
-		return 0
+	}
+	if len(podIDs) == 0 {
+		fmt.Fprintln(stderr, "Usage: tooldock-unmount [--force] <pod> [pod2 ...]")
+		return 2
 	}
 
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 
-	for _, podID := range args {
-		podID = strings.TrimSpace(podID)
-		if podID == "" {
-			continue
-		}
+	for _, podID := range podIDs {
 		spec, ok := b.cfg.Pods[podID]
 		if !ok {
 			fmt.Fprintf(stderr, "tooldock-unmount: pod %q is not in whitelist\n", podID)
 			return 1
 		}
-		if err := b.unmountPodLocked(spec, stdout); err != nil {
+		if err := b.unmountPodLocked(spec, clientID, force, stdout); err != nil {
 			fmt.Fprintf(stderr, "tooldock-unmount: pod %q failed: %v\n", podID, err)
 			return 1
 		}
@@ -635,26 +710,48 @@ func (b *broker) cmdUnmount(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func (b *broker) unmountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer) error {
+func (b *broker) unmountPodLocked(spec protocol.BrokerPodSpec, clientID string, force bool, stdout io.Writer) error {
+	isExclusive := spec.Sharing == "exclusive"
+	instancePodID := spec.Pod
+	containerName := spec.ContainerName
+	if isExclusive {
+		instancePodID = toolbus.ExclusivePodID(spec.Pod, clientID)
+		containerName = spec.ContainerName + "-" + clientID
+	} else if !force {
+		remaining := b.releaseLeaseLocked(spec.Pod, clientID)
+		if len(remaining) > 0 {
+			fmt.Fprintf(stdout, "released lease: %s (still held by: %s)\n", spec.Pod, strings.Join(remaining, ", "))
+			return nil
+		}
+	}
+
+	if !isExclusive {
+		delete(b.leases, spec.Pod)
+	}
+
+	return b.stopManagedPodLocked(spec.Pod, instancePodID, containerName, stdout)
+}
+
+func (b *broker) stopManagedPodLocked(basePod, instancePodID, containerName string, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
 	defer cancel()
 
-	existing, err := b.docker.InspectContainer(ctx, spec.ContainerName)
+	existing, err := b.docker.InspectContainer(ctx, containerName)
 	if err != nil {
 		return fmt.Errorf("inspect container: %w", err)
 	}
 	if existing == nil {
-		if b.activePodSet()[spec.Pod] {
-			return fmt.Errorf("pod %q is statically managed by compose (not dynamically mounted by broker)", spec.Pod)
+		if b.activePodSet()[instancePodID] {
+			return fmt.Errorf("pod %q is statically managed by compose (not dynamically mounted by broker)", basePod)
 		}
-		fmt.Fprintf(stdout, "not mounted: %s\n", spec.Pod)
+		fmt.Fprintf(stdout, "not mounted: %s\n", basePod)
 		return nil
 	}
 	if !b.isManagedByMe(existing.Config.Labels) {
-		return fmt.Errorf("refusing to touch container %q not managed by this broker", spec.ContainerName)
+		return fmt.Errorf("refusing to touch container %q not managed by this broker", containerName)
 	}
 
-	log.Printf("tool-broker: unmounting pod %q (container=%s)", spec.Pod, spec.ContainerName)
+	log.Printf("tool-broker: unmounting pod %q (instance=%s, container=%s)", basePod, instancePodID, containerName)
 	if err := b.docker.StopContainer(ctx, existing.ID, 5); err != nil {
 		return fmt.Errorf("stop container: %w", err)
 	}
@@ -663,15 +760,17 @@ func (b *broker) unmountPodLocked(spec protocol.BrokerPodSpec, stdout io.Writer)
 	}
 
 	// Ensure registry & shims reflect removal even if container was force-killed.
-	regFile := filepath.Join(b.cfg.SocketDir, "registry", spec.Pod+".json")
-	sockFile := filepath.Join(b.cfg.SocketDir, spec.Pod+".sock")
+	regFile := filepath.Join(b.cfg.SocketDir, "registry", instancePodID+".json")
+	sockFile := filepath.Join(b.cfg.SocketDir, instancePodID+".sock")
+	actFile := filepath.Join(b.cfg.SocketDir, "activity", instancePodID+".json")
 	_ = os.Remove(sockFile)
+	_ = os.Remove(actFile)
 	_ = toolbus.WithFileLock(b.lockPath, func() error {
 		_ = os.Remove(regFile)
 		return b.syncBusLocked()
 	})
 
-	fmt.Fprintf(stdout, "unmounted: %s\n", spec.Pod)
+	fmt.Fprintf(stdout, "unmounted: %s\n", basePod)
 	return nil
 }
 
@@ -718,30 +817,47 @@ func (b *broker) reapIdlePods() {
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 
+	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+	containers, err := b.docker.ListManagedContainers(ctx, b.cfg.Project)
+	cancel()
+	if err != nil {
+		return
+	}
+
 	now := time.Now()
-	for _, id := range sortedPodIDs(b.cfg.Pods) {
-		spec := b.cfg.Pods[id]
+	for _, c := range containers {
+		if c.State != "running" {
+			continue
+		}
+		instancePodID := c.Labels["tooldock.pod"]
+		basePod := c.Labels["tooldock.base_pod"]
+		if basePod == "" {
+			basePod = instancePodID
+		}
+		spec, ok := b.cfg.Pods[basePod]
+		if !ok {
+			continue
+		}
 		timeoutSec := b.effectiveIdleTimeout(spec)
 		if timeoutSec <= 0 {
 			continue
 		}
 
-		// Only reap dynamically mounted pods managed by this broker.
-		ctx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
-		existing, err := b.docker.InspectContainer(ctx, spec.ContainerName)
-		cancel()
-		if err != nil || existing == nil || !existing.State.Running || !b.isManagedByMe(existing.Config.Labels) {
-			continue
-		}
-
-		active, lastUsed := b.readPodActivity(id)
+		active, lastUsed := b.readPodActivity(instancePodID)
 		if active > 0 {
 			continue
 		}
 		if now.Sub(lastUsed) >= time.Duration(timeoutSec)*time.Second {
-			log.Printf("tool-broker: idle-reaping pod %q (idle=%.1fs >= %ds)", id, now.Sub(lastUsed).Seconds(), timeoutSec)
-			if err := b.unmountPodLocked(spec, io.Discard); err != nil {
-				log.Printf("tool-broker: idle-reap pod %q failed: %v", id, err)
+			containerName := spec.ContainerName
+			if cid := c.Labels["tooldock.client"]; cid != "" {
+				containerName = spec.ContainerName + "-" + cid
+			} else {
+				delete(b.leases, basePod)
+			}
+			log.Printf("tool-broker: idle-reaping pod %q (instance=%s, idle=%.1fs >= %ds)",
+				basePod, instancePodID, now.Sub(lastUsed).Seconds(), timeoutSec)
+			if err := b.stopManagedPodLocked(basePod, instancePodID, containerName, io.Discard); err != nil {
+				log.Printf("tool-broker: idle-reap pod %q failed: %v", instancePodID, err)
 			}
 		}
 	}

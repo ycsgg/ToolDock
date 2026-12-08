@@ -1,0 +1,81 @@
+version: 1
+project: tooldock-multi
+
+workspace:
+  host_path: ./workspaces-multi
+  mount_path: /workspaces
+
+toolbus:
+  image: tooldock/toolbus:local
+  socket_dir: /run/toolbus
+  shim_dir: /opt/tool-shims/bin
+  conflict_policy: error
+  max_hops: 8
+  broker:
+    enabled: true
+    lazy: true
+
+layers:
+  layer-base:
+    image: tooldock/poc-layer-base:local
+    mount_target: /opt/layers/base
+    env:
+      set:
+        LAYER_BASE_TAG: shared-base
+      prepend:
+        PATH: /opt/layers/base/bin
+
+  layer-alpha:
+    image: tooldock/poc-layer-alpha:local
+    mount_target: /opt/layers/alpha
+    requires: [layer-base]
+    env:
+      set:
+        ALPHA_PREFIX: A1
+      prepend:
+        PATH: /opt/layers/alpha/bin
+
+pods:
+  alpha:
+    image: alpine:3.21
+    sharing: shared
+    requires: [layer-alpha]
+    exports:
+      - name: alpha-transform
+        bin: /opt/layers/alpha/bin/alpha-transform
+        summary: "Shared stateless CLI pod across all agents"
+      - name: show-tmpdir
+        bin: /bin/sh
+        prepend_args: ["-c", "printf '%s\\n' \"${TMPDIR:-}\""]
+        summary: "Inspect per-client isolated TMPDIR inside shared pod"
+
+  daemon:
+    image: alpine:3.21
+    sharing: exclusive
+    daemons:
+      - name: mem-counter
+        cmd:
+          - /bin/sh
+          - -c
+          - |
+            rm -f /tmp/counter.req /tmp/counter.resp /tmp/counter.ready
+            mkfifo /tmp/counter.req /tmp/counter.resp
+            count=0
+            touch /tmp/counter.ready
+            while true; do
+              if read -r op < /tmp/counter.req; then
+                case "$op" in
+                  inc) count=$((count + 1)); printf '%d\n' "$count" > /tmp/counter.resp ;;
+                  get) printf '%d\n' "$count" > /tmp/counter.resp ;;
+                  *)   printf 'err\n' > /tmp/counter.resp ;;
+                esac
+              fi
+            done
+        restart: always
+        ready_cmd: ["test", "-f", "/tmp/counter.ready"]
+        ready_timeout_sec: 10
+    exports:
+      - name: counter
+        bin: /bin/sh
+        prepend_args: ["-c", "printf '%s\\n' \"${1:-inc}\" > /tmp/counter.req; cat /tmp/counter.resp", "--"]
+        summary: "Per-agent exclusive stateful counter daemon"

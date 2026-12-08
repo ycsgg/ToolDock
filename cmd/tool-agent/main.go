@@ -52,6 +52,9 @@ type agent struct {
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	cfgPath := flag.String("config", "/etc/tooldock/pod.json", "path to pod config json")
+	podIDOverride := flag.String("pod-id", "", "optional runtime pod ID override (for exclusive per-client pods)")
+	basePodOverride := flag.String("base-pod", "", "optional base pod ID (for exclusive per-client pods)")
+	clientIDOverride := flag.String("client-id", "", "optional owning client ID (for exclusive per-client pods)")
 	flag.Parse()
 
 	raw, err := os.ReadFile(*cfgPath)
@@ -61,6 +64,15 @@ func main() {
 	var cfg protocol.PodConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		log.Fatalf("tool-agent: parse config %s: %v", *cfgPath, err)
+	}
+	if *podIDOverride != "" {
+		cfg.Pod = *podIDOverride
+	}
+	if *basePodOverride != "" {
+		cfg.BasePod = *basePodOverride
+	}
+	if *clientIDOverride != "" {
+		cfg.ClientID = *clientIDOverride
 	}
 	applyDefaults(&cfg)
 
@@ -216,16 +228,28 @@ func (a *agent) run() error {
 }
 
 func (a *agent) register() error {
+	routePod := a.cfg.Pod
+	sharing := "shared"
+	if a.cfg.BasePod != "" {
+		routePod = a.cfg.BasePod
+	}
+	if a.cfg.ClientID != "" {
+		sharing = "exclusive"
+	}
 	exports := make([]protocol.CatalogExport, 0, len(a.cfg.Exports))
 	for _, exp := range a.cfg.Exports {
 		exports = append(exports, protocol.CatalogExport{
 			Name:    exp.Name,
-			Pod:     a.cfg.Pod,
+			Pod:     routePod,
 			Summary: exp.Summary,
 		})
 	}
 	entry := protocol.RegistryEntry{
 		Pod:        a.cfg.Pod,
+		BasePod:    a.cfg.BasePod,
+		ClientID:   a.cfg.ClientID,
+		Sharing:    sharing,
+		Status:     "running",
 		Platform:   a.cfg.Platform,
 		Socket:     a.socketPath,
 		StartedAt:  time.Now().UTC().Format(time.RFC3339),
@@ -458,7 +482,11 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 	defer closePassedFDs()
 
 	// Defense-in-depth loop & max-hops check.
-	if err := checkChain(req.Env["TOOLBUS_CHAIN"], a.cfg.Pod, a.cfg.MaxHops); err != nil {
+	chainPodID := a.cfg.Pod
+	if a.cfg.BasePod != "" {
+		chainPodID = a.cfg.BasePod
+	}
+	if err := checkChain(req.Env["TOOLBUS_CHAIN"], chainPodID, a.cfg.MaxHops); err != nil {
 		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: err.Error()})
 		return
 	}
@@ -475,7 +503,23 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 	// Re-filter forwarded env on server side for defense in depth.
 	allowedClientEnv := filterMap(req.Env, a.cfg.ForwardEnv)
 	childEnv := a.mergedEnv(allowedClientEnv, exportEnv)
-	childEnv["TOOLBUS_CHAIN"] = appendChain(req.Env["TOOLBUS_CHAIN"], a.cfg.Pod)
+	childEnv["TOOLBUS_CHAIN"] = appendChain(req.Env["TOOLBUS_CHAIN"], chainPodID)
+
+	// Per-client TMPDIR isolation inside shared pods when caller did not set TMPDIR explicitly.
+	clientID := strings.TrimSpace(req.ClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(allowedClientEnv["TOOLBUS_CLIENT_ID"])
+	}
+	if clientID != "" {
+		sanitized := toolbus.SanitizeClientID(clientID)
+		childEnv["TOOLBUS_CLIENT_ID"] = sanitized
+		if allowedClientEnv["TMPDIR"] == "" {
+			tmpDir := filepath.Join("/tmp", "tooldock-"+sanitized)
+			if err := os.MkdirAll(tmpDir, 0o700); err == nil {
+				childEnv["TMPDIR"] = tmpDir
+			}
+		}
+	}
 
 	resolvedBin := resolveBin(bin, childEnv["PATH"])
 	cmd := exec.Command(resolvedBin, args...)

@@ -292,12 +292,17 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			if pod.Lazy != nil {
 				podLazy = *pod.Lazy
 			}
+			podSharing := pod.Sharing
+			if podSharing == "" {
+				podSharing = "shared"
+			}
 			brokerCfg.Pods[podID] = protocol.BrokerPodSpec{
 				Pod:            podID,
 				ContainerName:  s.Project + "-dyn-" + podID,
 				ServiceAlias:   "pod-" + podID,
 				Image:          pod.Image,
 				Platform:       pod.Platform,
+				Sharing:        podSharing,
 				Lazy:           podLazy,
 				IdleTimeoutSec: pod.IdleTimeoutSec,
 				Entrypoint:     entrypoint,
@@ -550,6 +555,9 @@ func selectStaticPods(s *spec.Stack, filter []string, globalLazy bool) ([]string
 				if *pod.Autostart {
 					out = append(out, id)
 				}
+				continue
+			}
+			if pod.Sharing == "exclusive" {
 				continue
 			}
 			podLazy := globalLazy
