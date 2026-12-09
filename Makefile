@@ -16,7 +16,7 @@ build-cli:
 		--build-arg CLI_OS=$(HOST_OS) \
 		--build-arg CLI_ARCH=$(HOST_ARCH) \
 		--output type=local,dest=./bin .
-	chmod +x ./bin/tooldock
+	chmod +x ./bin/tooldock ./bin/toolbus-mcp
 
 poc:
 	./examples/poc/verify.sh

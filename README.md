@@ -64,6 +64,8 @@ make build
 ./bin/tooldock status   -o <out-dir>
 ./bin/tooldock logs     -o <out-dir> [-f] [--tail 100] [service...]
 ./bin/tooldock down     -o <out-dir> [-v]
+./bin/tooldock mcp serve [--socket /run/toolbus] [--catalog /opt/tool-shims/catalog.json] [--http 127.0.0.1:8787/mcp]
+./bin/toolbus-mcp        [--socket /run/toolbus] [--catalog /opt/tool-shims/catalog.json] [--http 127.0.0.1:8787/mcp]
 ```
 
 `tooldock render` produces 5 artifacts in `<out-dir>`:
@@ -320,6 +322,58 @@ Multiple independent Agent/Harness containers can share **one** ToolDock pool (`
 
 ---
 
+## 6b. Playbook E: Standalone MCP Server (`toolbus-mcp` / `tooldock mcp serve`)
+
+ToolDock includes a standalone, zero-dependency **Model Context Protocol (MCP) JSON-RPC 2.0 server** that exposes any ToolDock stack directly as MCP tools — compatible with **Claude Desktop**, **Claude Code**, **Codex CLI**, **Cursor**, **Lancer**, and any other MCP client.
+
+### Transports
+
+- **Stdio (default)**: newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (diagnostic logs go to `stderr`).
+  ```bash
+  ./bin/toolbus-mcp --socket /run/toolbus --catalog /opt/tool-shims/catalog.json
+  # Equivalent via the unified CLI:
+  ./bin/tooldock mcp serve --socket /run/toolbus --catalog /opt/tool-shims/catalog.json
+  ```
+- **Streamable HTTP (`--http`)**:
+  ```bash
+  ./bin/toolbus-mcp --socket /run/toolbus --catalog /opt/tool-shims/catalog.json --http 127.0.0.1:8787/mcp
+  ```
+
+### Supported MCP Methods & Tool Schema
+
+- Implements `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
+- Reads live ToolBus registry entries (and lazy broker pods) from `--socket` (default `TOOLBUS_SOCKET_DIR` or `/run/toolbus`), falling back to `--catalog` (`catalog.json`) when the live registry is empty.
+- Each exported ToolDock tool is exposed with JSON Schema parameters:
+  - `args` (`string[]`): command-line arguments
+  - `stdin` (`string`, optional): standard input text
+  - `cwd` (`string`, optional): working directory inside the shared workspace
+  - `timeout_sec` (`integer`, optional): execution timeout in seconds
+- When the catalog is empty (or when `--expose-run` is passed), exposes a generic `tooldock_run` tool accepting `command`, optional `pod`, `args`, `stdin`, `cwd`, and `timeout_sec`.
+- Executes `tools/call` directly over ToolBus Unix Domain Sockets (using SCM_RIGHTS stdio pipe passing) and returns MCP `content: [{type: "text", text: ...}]` with `isError: true` on non-zero exit codes or transport errors.
+
+### Example Client Configurations
+
+**Claude Desktop / Claude Code / Cursor (`mcp.json`)**:
+```json
+{
+  "mcpServers": {
+    "tooldock": {
+      "command": "/path/to/toolbus-mcp",
+      "args": ["--socket", "/run/toolbus", "--catalog", "/opt/tool-shims/catalog.json"]
+    }
+  }
+}
+```
+
+**Codex CLI (`config.toml`)**:
+```toml
+[mcp_servers.tooldock]
+command = "/path/to/toolbus-mcp"
+args = ["--socket", "/run/toolbus", "--catalog", "/opt/tool-shims/catalog.json"]
+```
+
+---
+
 ## 7. Hard Rules & Common Pitfalls for AI Agents
 
 1. **NEVER mount `/var/run/docker.sock`** into the Harness or any Tool Pod. ToolBus operates purely over Unix Domain Sockets in `/run/toolbus`.
@@ -340,10 +394,12 @@ Multiple independent Agent/Harness containers can share **one** ToolDock pool (`
 ```text
 ToolDock/
   cmd/
-    tooldock/              # Assembler CLI (validate / graph / render)
+    tooldock/              # Assembler CLI (validate / graph / render / mcp serve)
     tool-agent/            # Pod runtime daemon & UDS exec server
     tool-shim/             # Static CLI shim & toolrun client
+    toolbus-mcp/           # Standalone MCP JSON-RPC 2.0 server (stdio & Streamable HTTP)
   internal/
+    mcp/                   # MCP server, ToolBus UDS client, stdio & HTTP transports
     spec/                  # YAML schema, validation, DAG topo-sort & cycle detection
     render/                # Compose, Pod config, catalog & attach-snippet generator
     protocol/              # Wire protocol & registry schemas

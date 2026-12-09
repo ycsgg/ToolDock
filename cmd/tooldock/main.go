@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/tooldock/tooldock/internal/mcp"
 	"github.com/tooldock/tooldock/internal/protocol"
 	"github.com/tooldock/tooldock/internal/render"
 	"github.com/tooldock/tooldock/internal/spec"
@@ -41,6 +42,8 @@ func main() {
 		err = cmdStatus(args)
 	case "logs":
 		err = cmdLogs(args)
+	case "mcp":
+		err = cmdMCP(args)
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -270,6 +273,21 @@ func cmdLogs(args []string) error {
 	return runPassthrough("docker", cmdArgs...)
 }
 
+func cmdMCP(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Print(`tooldock mcp - Standalone MCP JSON-RPC 2.0 server over ToolBus
+
+Usage:
+  tooldock mcp serve [--socket /run/toolbus] [--catalog /opt/tool-shims/catalog.json] [--prefix td_] [--http 127.0.0.1:8787/mcp]
+`)
+		return nil
+	}
+	if args[0] != "serve" {
+		return fmt.Errorf("unknown mcp subcommand %q (expected 'serve')", args[0])
+	}
+	return mcp.RunServeCLI("tooldock mcp serve", args[1:], os.Stdin, os.Stdout, os.Stderr)
+}
+
 func requireCompose(outDir string) (string, error) {
 	p := filepath.Join(outDir, "docker-compose.generated.yml")
 	if _, err := os.Stat(p); err != nil {
@@ -297,5 +315,6 @@ Usage:
   tooldock down     [-o .tooldock] [-v]
   tooldock status   [-o .tooldock]
   tooldock logs     [-o .tooldock] [-f] [--tail 100] [service...]
+  tooldock mcp      serve [--socket /run/toolbus] [--catalog <catalog.json>] [--http 127.0.0.1:8787/mcp]
 `)
 }
