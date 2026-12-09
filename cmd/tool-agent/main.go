@@ -39,6 +39,8 @@ type agent struct {
 	regPath       string
 	lockPath      string
 	activityPath  string
+	traceFile     string
+	trialID       string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -135,6 +137,11 @@ func newAgent(cfg protocol.PodConfig) *agent {
 		exportsByName[exp.Name] = exp
 	}
 
+	traceFile := strings.TrimSpace(os.Getenv("TOOLBUS_TRACE_FILE"))
+	trialID := strings.TrimSpace(os.Getenv("TOOLBUS_TRIAL_ID"))
+	delete(podEnv, "TOOLBUS_TRACE_FILE")
+	delete(podEnv, "TOOLBUS_TRIAL_ID")
+
 	ctx, cancel := context.WithCancel(context.Background())
 	return &agent{
 		cfg:           cfg,
@@ -146,6 +153,8 @@ func newAgent(cfg protocol.PodConfig) *agent {
 		regPath:       filepath.Join(cfg.SocketDir, "registry", cfg.Pod+".json"),
 		lockPath:      filepath.Join(cfg.SocketDir, ".lock"),
 		activityPath:  filepath.Join(cfg.SocketDir, "activity", cfg.Pod+".json"),
+		traceFile:     traceFile,
+		trialID:       trialID,
 		ctx:           ctx,
 		cancel:        cancel,
 		activeProcs:   make(map[int]struct{}),
@@ -601,12 +610,102 @@ func (a *agent) handleConn(conn *net.UnixConn) {
 	cmd.Env = toolbus.MapToEnviron(childEnv)
 	cmd.Dir = a.resolveCwd(req.Cwd)
 
+	startTime := time.Now().UTC()
+	var (
+		exitCode int
+		timedOut bool
+		errMsg   string
+	)
 	if req.IsTTY {
-		a.execTTY(conn, cmd, req, cred, timeoutSec, leftover)
+		exitCode, timedOut, errMsg = a.execTTY(conn, cmd, req, cred, timeoutSec, leftover)
+	} else {
+		exitCode, timedOut, errMsg = a.execPipe(conn, cmd, fds, cred, timeoutSec, leftover)
+		fds = nil // ownership transferred to execPipe
+	}
+	a.appendTraceEvent(req, args, startTime, exitCode, timedOut, errMsg)
+}
+
+type toolTraceRecord struct {
+	Seq        int       `json:"seq"`
+	TS         time.Time `json:"ts"`
+	TrialID    string    `json:"trial_id,omitempty"`
+	Stream     string    `json:"stream"`
+	Pod        string    `json:"pod"`
+	Cmd        string    `json:"cmd"`
+	Args       []string  `json:"args,omitempty"`
+	ExitCode   int       `json:"exit_code"`
+	DurationMS int64     `json:"duration_ms"`
+	TimedOut   bool      `json:"timed_out,omitempty"`
+	Error      string    `json:"error,omitempty"`
+}
+
+func (a *agent) appendTraceEvent(req protocol.ExecRequest, args []string, startTime time.Time, exitCode int, timedOut bool, errMsg string) {
+	if a.traceFile == "" {
 		return
 	}
-	a.execPipe(conn, cmd, fds, cred, timeoutSec, leftover)
-	fds = nil // ownership transferred to execPipe
+	_ = os.MkdirAll(filepath.Dir(a.traceFile), 0o755)
+	f, err := os.OpenFile(a.traceFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+
+	// Maintain a shared monotonic sequence counter across all pods writing to the same trace file.
+	seqPath := a.traceFile + ".seq"
+	seq := 1
+	if raw, err := os.ReadFile(seqPath); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && n >= 0 {
+			seq = n + 1
+		}
+	}
+	_ = os.WriteFile(seqPath, []byte(strconv.Itoa(seq)), 0o644)
+
+	podName := a.cfg.Pod
+	if a.cfg.BasePod != "" {
+		podName = a.cfg.BasePod
+	}
+	cmdName := req.Command
+	if cmdName == "" && len(args) > 0 {
+		cmdName = args[0]
+	}
+	trimmedArgs := make([]string, 0, min(len(args), 16))
+	for i, arg := range args {
+		if i >= 16 {
+			trimmedArgs = append(trimmedArgs, fmt.Sprintf("...(+%d more)", len(args)-i))
+			break
+		}
+		if len(arg) > 256 {
+			arg = arg[:256] + "..."
+		}
+		trimmedArgs = append(trimmedArgs, arg)
+	}
+	tid := a.trialID
+	if tid == "" {
+		tid = strings.TrimSpace(req.ClientID)
+	}
+	rec := toolTraceRecord{
+		Seq:        seq,
+		TS:         startTime,
+		TrialID:    tid,
+		Stream:     "tool",
+		Pod:        podName,
+		Cmd:        cmdName,
+		Args:       trimmedArgs,
+		ExitCode:   exitCode,
+		DurationMS: time.Since(startTime).Milliseconds(),
+		TimedOut:   timedOut,
+		Error:      errMsg,
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	_, _ = f.Write(line)
 }
 
 func (a *agent) childCredential() *syscall.Credential {
@@ -624,13 +723,14 @@ func (a *agent) childCredential() *syscall.Credential {
 	return &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
 }
 
-func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, cred *syscall.Credential, timeoutSec int, leftover []byte) {
+func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, cred *syscall.Credential, timeoutSec int, leftover []byte) (int, bool, string) {
 	if len(fds) < 3 {
 		for _, fd := range fds {
 			_ = syscall.Close(fd)
 		}
-		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("expected 3 stdio fds, got %d", len(fds))})
-		return
+		msg := fmt.Sprintf("expected 3 stdio fds, got %d", len(fds))
+		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: msg})
+		return 1, false, msg
 	}
 
 	stdinFile := os.NewFile(uintptr(fds[0]), "stdin")
@@ -655,8 +755,9 @@ func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, cred *sys
 
 	if err := cmd.Start(); err != nil {
 		closeStdio()
-		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("start %s: %v", cmd.Path, err)})
-		return
+		msg := fmt.Sprintf("start %s: %v", cmd.Path, err)
+		_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: msg})
+		return 127, false, msg
 	}
 	// Child inherited its own dup of stdio fds; close parent copies immediately so EOF propagates properly.
 	closeStdio()
@@ -667,7 +768,7 @@ func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, cred *sys
 	if err := sendControl(conn, protocol.ControlMsg{Type: "started", PID: pid}); err != nil {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		_ = cmd.Wait()
-		return
+		return 1, false, err.Error()
 	}
 
 	done := make(chan struct{})
@@ -692,9 +793,10 @@ func (a *agent) execPipe(conn *net.UnixConn, cmd *exec.Cmd, fds []int, cred *sys
 		exitMsg.Message = fmt.Sprintf("tool-agent[%s]: command timed out after %ds", a.cfg.Pod, timeoutSec)
 	}
 	_ = sendControl(conn, exitMsg)
+	return exitMsg.Code, timedOut.Load(), exitMsg.Message
 }
 
-func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequest, cred *syscall.Credential, timeoutSec int, leftover []byte) {
+func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequest, cred *syscall.Credential, timeoutSec int, leftover []byte) (int, bool, string) {
 	rows, cols := req.Rows, req.Cols
 	if rows == 0 {
 		rows = 24
@@ -709,8 +811,9 @@ func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequ
 		var tty *os.File
 		ptmx, tty, err = pty.Open()
 		if err != nil {
-			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty open: %v", err)})
-			return
+			msg := fmt.Sprintf("pty open: %v", err)
+			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: msg})
+			return 1, false, msg
 		}
 		_ = pty.Setsize(ptmx, &pty.Winsize{Rows: rows, Cols: cols})
 		_ = os.Chown(tty.Name(), int(cred.Uid), int(cred.Gid))
@@ -725,15 +828,17 @@ func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequ
 		if err = cmd.Start(); err != nil {
 			_ = tty.Close()
 			_ = ptmx.Close()
-			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty start %s: %v", cmd.Path, err)})
-			return
+			msg := fmt.Sprintf("pty start %s: %v", cmd.Path, err)
+			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: msg})
+			return 127, false, msg
 		}
 		_ = tty.Close()
 	} else {
 		ptmx, err = pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
 		if err != nil {
-			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: fmt.Sprintf("pty start %s: %v", cmd.Path, err)})
-			return
+			msg := fmt.Sprintf("pty start %s: %v", cmd.Path, err)
+			_ = sendControl(conn, protocol.ControlMsg{Type: "error", Message: msg})
+			return 127, false, msg
 		}
 	}
 	defer ptmx.Close()
@@ -744,7 +849,7 @@ func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequ
 	if err := toolbus.SendMsgWithFDs(conn, protocol.ControlMsg{Type: "started", PID: pid}, int(ptmx.Fd())); err != nil {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		_ = cmd.Wait()
-		return
+		return 1, false, err.Error()
 	}
 
 	done := make(chan struct{})
@@ -769,6 +874,7 @@ func (a *agent) execTTY(conn *net.UnixConn, cmd *exec.Cmd, req protocol.ExecRequ
 		exitMsg.Message = fmt.Sprintf("tool-agent[%s]: command timed out after %ds", a.cfg.Pod, timeoutSec)
 	}
 	_ = sendControl(conn, exitMsg)
+	return exitMsg.Code, timedOut.Load(), exitMsg.Message
 }
 
 func reapProcessGroup(pid int) {
