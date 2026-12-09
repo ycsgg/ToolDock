@@ -21,6 +21,7 @@ type Options struct {
 	SpecDir        string
 	OutDir         string
 	PodFilter      []string // optional subset of pods to start statically ("none" starts 0 static pods)
+	Layers         []string // optional dynamic layer attachments (<layer> or <pod>:<layer>, comma-separated)
 	NoHarness      bool
 	WithBroker     bool
 	Lazy           bool // implies WithBroker; enables transparent cold-start for non-autostart pods
@@ -78,17 +79,28 @@ type composeVolDef struct {
 // - <OutDir>/docker-compose.generated.yml
 // - <OutDir>/harness-attach.snippet.yml
 func Render(s *spec.Stack, opts Options) (*Result, error) {
+	globalLazy := opts.Lazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Lazy)
+	brokerEnabled := opts.WithBroker || globalLazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Enabled)
+
+	staticPods, err := SelectStaticPods(s, opts.PodFilter, globalLazy)
+	if err != nil {
+		return nil, err
+	}
+	var extraRequires map[string][]string
+	if len(opts.Layers) > 0 {
+		staticPods, extraRequires, err = s.PlanLayerAttachments(staticPods, opts.Layers)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := s.ValidateExportConflicts(staticPods, extraRequires); err != nil {
+		return nil, err
+	}
+
 	if err := os.MkdirAll(filepath.Join(opts.OutDir, "configs"), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir outdir: %w", err)
 	}
 
-	globalLazy := opts.Lazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Lazy)
-	brokerEnabled := opts.WithBroker || globalLazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Enabled)
-
-	staticPods, err := selectStaticPods(s, opts.PodFilter, globalLazy)
-	if err != nil {
-		return nil, err
-	}
 	staticSet := make(map[string]bool, len(staticPods))
 	for _, id := range staticPods {
 		staticSet[id] = true
@@ -193,10 +205,11 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 	var dependServices []string
 	for _, podID := range podsToConfig {
 		pod := s.Pods[podID]
-		resolvedLayers, err := s.ResolvePodLayers(podID)
+		resolvedLayers, err := s.ResolvePodLayersWithExtra(podID, extraRequires[podID])
 		if err != nil {
 			return nil, fmt.Errorf("pod %q: %w", podID, err)
 		}
+		effectiveExports := s.EffectivePodExports(podID, resolvedLayers)
 
 		// Build topological env steps: layers in DAG order, then pod env last.
 		var envSteps []protocol.EnvOps
@@ -238,7 +251,7 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			ForwardEnv:     s.Toolbus.ForwardEnv,
 			EnvSteps:       envSteps,
 			Daemons:        pod.Daemons,
-			Exports:        pod.Exports,
+			Exports:        effectiveExports,
 		}
 
 		cfgPath := filepath.Join(opts.OutDir, "configs", podID+".json")
@@ -259,8 +272,8 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		agentBin := filepath.Join(s.Toolbus.ToolbusRoot, "arch", toolbus.ArchSlug(podPlatform), "tool-agent")
 		entrypoint := []string{agentBin, "--config", "/etc/tooldock/pod.json"}
 
-		regExports := make([]protocol.CatalogExport, 0, len(pod.Exports))
-		for _, exp := range pod.Exports {
+		regExports := make([]protocol.CatalogExport, 0, len(effectiveExports))
+		for _, exp := range effectiveExports {
 			regExports = append(regExports, protocol.CatalogExport{
 				Name:    exp.Name,
 				Pod:     podID,
@@ -557,7 +570,8 @@ func allSortedPods(s *spec.Stack) []string {
 	return out
 }
 
-func selectStaticPods(s *spec.Stack, filter []string, globalLazy bool) ([]string, error) {
+// SelectStaticPods resolves which pods should be started statically given an optional --pods filter.
+func SelectStaticPods(s *spec.Stack, filter []string, globalLazy bool) ([]string, error) {
 	if len(filter) == 0 {
 		var out []string
 		for _, id := range allSortedPods(s) {

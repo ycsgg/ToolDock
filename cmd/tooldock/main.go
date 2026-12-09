@@ -76,6 +76,8 @@ func cmdValidate(args []string) error {
 func cmdGraph(args []string) error {
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	file := fs.String("f", "tooldock.yaml", "path to tooldock.yaml")
+	pods := fs.String("pods", "", "optional comma-separated subset of pods to preview (use 'none' for 0 static pods)")
+	layersFlag := fs.String("layers", "", "optional comma-separated layers to dynamically attach (<layer> or <pod>:<layer>)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -84,18 +86,46 @@ func cmdGraph(args []string) error {
 		return err
 	}
 
-	podIDs := make([]string, 0, len(s.Pods))
-	for id := range s.Pods {
-		podIDs = append(podIDs, id)
-	}
-	sort.Strings(podIDs)
-
-	for _, id := range podIDs {
-		pod := s.Pods[id]
-		layers, err := s.ResolvePodLayers(id)
+	var podIDs []string
+	var extraRequires map[string][]string
+	if strings.TrimSpace(*pods) == "" && strings.TrimSpace(*layersFlag) == "" {
+		podIDs = make([]string, 0, len(s.Pods))
+		for id := range s.Pods {
+			podIDs = append(podIDs, id)
+		}
+		sort.Strings(podIDs)
+	} else {
+		var filter []string
+		if strings.TrimSpace(*pods) != "" {
+			filter = []string{*pods}
+		}
+		globalLazy := s.Toolbus.Broker != nil && s.Toolbus.Broker.Lazy
+		podIDs, err = render.SelectStaticPods(s, filter, globalLazy)
 		if err != nil {
 			return err
 		}
+		if strings.TrimSpace(*layersFlag) != "" {
+			podIDs, extraRequires, err = s.PlanLayerAttachments(podIDs, []string{*layersFlag})
+			if err != nil {
+				return err
+			}
+		}
+		if err := s.ValidateExportConflicts(podIDs, extraRequires); err != nil {
+			return err
+		}
+		if len(podIDs) == 0 {
+			fmt.Println("(no active pods)")
+			return nil
+		}
+	}
+
+	for _, id := range podIDs {
+		pod := s.Pods[id]
+		resolvedLayers, err := s.ResolvePodLayersWithExtra(id, extraRequires[id])
+		if err != nil {
+			return err
+		}
+		effectiveExports := s.EffectivePodExports(id, resolvedLayers)
 		arch := pod.Platform
 		if arch == "" {
 			arch = s.Toolbus.HarnessArch
@@ -105,11 +135,14 @@ func cmdGraph(args []string) error {
 			sharing = "shared"
 		}
 		fmt.Printf("pod %-12s [%s, %s] image=%s\n", id, arch, sharing, pod.Image)
-		if len(layers) == 0 {
+		if len(pod.AcceptsLayers) > 0 {
+			fmt.Printf("  accepts_layers: %s (priority=%d)\n", strings.Join(pod.AcceptsLayers, ", "), pod.LayerHostPriority)
+		}
+		if len(resolvedLayers) == 0 {
 			fmt.Printf("  layers: (none)\n")
 		} else {
-			names := make([]string, 0, len(layers))
-			for _, l := range layers {
+			names := make([]string, 0, len(resolvedLayers))
+			for _, l := range resolvedLayers {
 				names = append(names, fmt.Sprintf("%s@%s", l.ID, l.Spec.MountTarget))
 			}
 			fmt.Printf("  layers (topo): %s\n", strings.Join(names, " -> "))
@@ -121,9 +154,9 @@ func cmdGraph(args []string) error {
 			}
 			fmt.Printf("  daemons: %s\n", strings.Join(dnames, ", "))
 		}
-		if len(pod.Exports) > 0 {
-			enames := make([]string, 0, len(pod.Exports))
-			for _, e := range pod.Exports {
+		if len(effectiveExports) > 0 {
+			enames := make([]string, 0, len(effectiveExports))
+			for _, e := range effectiveExports {
 				enames = append(enames, e.Name)
 			}
 			fmt.Printf("  exports: %s\n", strings.Join(enames, ", "))
@@ -137,6 +170,7 @@ func cmdRender(args []string) (*render.Result, error) {
 	file := fs.String("f", "tooldock.yaml", "path to tooldock.yaml")
 	outDir := fs.String("o", ".tooldock", "output directory for generated compose & configs")
 	pods := fs.String("pods", "", "comma-separated subset of pods to start statically (use 'none' for 0 static pods)")
+	layersFlag := fs.String("layers", "", "comma-separated layers to dynamically attach (<layer> or <pod>:<layer>)")
 	noHarness := fs.Bool("no-harness", false, "omit harness service even if defined in spec")
 	withBroker := fs.Bool("with-broker", false, "enable tooldock-broker sidecar for self-service on-demand mounting")
 	lazy := fs.Bool("lazy", false, "opt-in transparent cold-start via tooldock-broker (disabled by default; implies --with-broker)")
@@ -154,11 +188,16 @@ func cmdRender(args []string) (*render.Result, error) {
 	if strings.TrimSpace(*pods) != "" {
 		filter = []string{*pods}
 	}
+	var layerArgs []string
+	if strings.TrimSpace(*layersFlag) != "" {
+		layerArgs = []string{*layersFlag}
+	}
 
 	res, err := render.Render(s, render.Options{
 		SpecDir:        filepath.Dir(*file),
 		OutDir:         *outDir,
 		PodFilter:      filter,
+		Layers:         layerArgs,
 		NoHarness:      *noHarness,
 		WithBroker:     *withBroker,
 		Lazy:           *lazy,
@@ -309,9 +348,9 @@ func printUsage() {
 
 Usage:
   tooldock validate -f <tooldock.yaml>
-  tooldock graph    -f <tooldock.yaml>
-  tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
-  tooldock up       -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+  tooldock graph    -f <tooldock.yaml> [--pods p1,p2|none] [--layers l1,pod:l2]
+  tooldock render   -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--layers l1,pod:l2] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+  tooldock up       -f <tooldock.yaml> [-o .tooldock] [--pods p1,p2|none] [--layers l1,pod:l2] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
   tooldock down     [-o .tooldock] [-v]
   tooldock status   [-o .tooldock]
   tooldock logs     [-o .tooldock] [-f] [--tail 100] [service...]

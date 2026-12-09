@@ -58,9 +58,9 @@ make build
 
 # CLI subcommands
 ./bin/tooldock validate -f <stack.yaml>
-./bin/tooldock graph    -f <stack.yaml>
-./bin/tooldock render   -f <stack.yaml> -o <out-dir> [--pods podA,podB|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
-./bin/tooldock up       -f <stack.yaml> -o <out-dir> [--pods podA,podB|none] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+./bin/tooldock graph    -f <stack.yaml> [--pods podA,podB|none] [--layers layerA,podB:layerB]
+./bin/tooldock render   -f <stack.yaml> -o <out-dir> [--pods podA,podB|none] [--layers layerA,podB:layerB] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
+./bin/tooldock up       -f <stack.yaml> -o <out-dir> [--pods podA,podB|none] [--layers layerA,podB:layerB] [--with-broker] [--lazy] [--idle-timeout N] [--no-harness]
 ./bin/tooldock status   -o <out-dir>
 ./bin/tooldock logs     -o <out-dir> [-f] [--tail 100] [service...]
 ./bin/tooldock down     -o <out-dir> [-v]
@@ -158,17 +158,20 @@ layers:
       prepend:
         PATH: /opt/pkgs/foo/bin
         PYTHONPATH: /opt/pkgs/foo/site-packages
-
-pods:
-  worker:
-    image: debian:bookworm-slim   # unmodified stock image!
-    requires: [pkg-foo]           # transitively resolves [rt-example, pkg-foo]
-    exports:
+    exports:                      # optional layer-owned exports (inherited by any pod mounting this layer)
       - name: foo                 # becomes /opt/tool-shims/bin/foo
         bin: /opt/pkgs/foo/bin/foo
         prepend_args: []          # optional fixed leading args
         env: {}                   # optional command-specific env
         summary: "Short description shown by toolrun --list / catalog.json"
+
+pods:
+  worker:
+    image: debian:bookworm-slim   # unmodified stock image!
+    autostart: false              # optional: pure on-demand host pod for --layers
+    accepts_layers: [rt-example]  # root layer IDs (or "*") this pod can dynamically host
+    layer_host_priority: 10       # active pod picks highest priority; fallback auto-activation picks lowest
+    requires: [pkg-foo]           # static layers (merged & diamond-deduplicated with --layers)
 
   stateful:
     image: myorg/pod-daemon:local
@@ -196,6 +199,12 @@ pods:
 
 # Or assemble only a subset of pods on demand (DAG layers auto-pruned)
 ./bin/tooldock render -f tooldock.yaml -o .tooldock --pods worker,stateful --no-harness
+
+# Or compose layers dynamically onto compatible pods (diamond DAG auto-deduplicated)
+# - Implicit `<layer>` attaches to the highest-priority active compatible pod, or auto-activates the lowest-priority fallback pod
+# - Explicit `<pod>:<layer>` binds a layer directly to a specific pod
+./bin/tooldock graph  -f tooldock.yaml --pods none --layers pkg-foo,pkg-bar
+./bin/tooldock render -f tooldock.yaml -o .tooldock --pods none --layers pkg-foo,pkg-bar --no-harness
 
 # Launch the tool stack
 docker compose -f .tooldock/docker-compose.generated.yml up -d

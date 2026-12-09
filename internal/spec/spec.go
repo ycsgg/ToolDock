@@ -53,32 +53,35 @@ type ToolbusSpec struct {
 }
 
 type LayerSpec struct {
-	Image       string          `yaml:"image"`
-	MountTarget string          `yaml:"mount_target"`
-	Requires    []string        `yaml:"requires,omitempty"`
-	Env         protocol.EnvOps `yaml:"env,omitempty"`
+	Image       string                `yaml:"image"`
+	MountTarget string                `yaml:"mount_target"`
+	Requires    []string              `yaml:"requires,omitempty"`
+	Env         protocol.EnvOps       `yaml:"env,omitempty"`
+	Exports     []protocol.ExportSpec `yaml:"exports,omitempty"`
 }
 
 type PodSpec struct {
-	Image          string                `yaml:"image"`
-	Platform       string                `yaml:"platform,omitempty"`
-	Sharing        string                `yaml:"sharing,omitempty"` // shared (default) | exclusive
-	Autostart      *bool                 `yaml:"autostart,omitempty"`
-	Lazy           *bool                 `yaml:"lazy,omitempty"`
-	IdleTimeoutSec int                   `yaml:"idle_timeout_sec,omitempty"`
-	ExecTimeoutSec int                   `yaml:"exec_timeout_sec,omitempty"`
-	UID            *int                  `yaml:"uid,omitempty"`
-	GID            *int                  `yaml:"gid,omitempty"`
-	Requires       []string              `yaml:"requires,omitempty"`
-	CapAdd         []string              `yaml:"cap_add,omitempty"`
-	SecurityOpt    []string              `yaml:"security_opt,omitempty"`
-	ShmSize        string                `yaml:"shm_size,omitempty"`
-	NetworkMode    string                `yaml:"network_mode,omitempty"`
-	ExtraHosts     []string              `yaml:"extra_hosts,omitempty"`
-	ExtraVolumes   []string              `yaml:"extra_volumes,omitempty"`
-	Env            protocol.EnvOps       `yaml:"env,omitempty"`
-	Daemons        []protocol.DaemonSpec `yaml:"daemons,omitempty"`
-	Exports        []protocol.ExportSpec `yaml:"exports,omitempty"`
+	Image             string                `yaml:"image"`
+	Platform          string                `yaml:"platform,omitempty"`
+	Sharing           string                `yaml:"sharing,omitempty"` // shared (default) | exclusive
+	Autostart         *bool                 `yaml:"autostart,omitempty"`
+	Lazy              *bool                 `yaml:"lazy,omitempty"`
+	IdleTimeoutSec    int                   `yaml:"idle_timeout_sec,omitempty"`
+	ExecTimeoutSec    int                   `yaml:"exec_timeout_sec,omitempty"`
+	UID               *int                  `yaml:"uid,omitempty"`
+	GID               *int                  `yaml:"gid,omitempty"`
+	Requires          []string              `yaml:"requires,omitempty"`
+	AcceptsLayers     []string              `yaml:"accepts_layers,omitempty"`
+	LayerHostPriority int                   `yaml:"layer_host_priority,omitempty"`
+	CapAdd            []string              `yaml:"cap_add,omitempty"`
+	SecurityOpt       []string              `yaml:"security_opt,omitempty"`
+	ShmSize           string                `yaml:"shm_size,omitempty"`
+	NetworkMode       string                `yaml:"network_mode,omitempty"`
+	ExtraHosts        []string              `yaml:"extra_hosts,omitempty"`
+	ExtraVolumes      []string              `yaml:"extra_volumes,omitempty"`
+	Env               protocol.EnvOps       `yaml:"env,omitempty"`
+	Daemons           []protocol.DaemonSpec `yaml:"daemons,omitempty"`
+	Exports           []protocol.ExportSpec `yaml:"exports,omitempty"`
 }
 
 type HarnessSpec struct {
@@ -176,6 +179,11 @@ func (s *Stack) Validate() error {
 				return fmt.Errorf("layer %q requires unknown layer %q", id, dep)
 			}
 		}
+		for _, exp := range l.Exports {
+			if err := validateExportSpec("layer", id, exp); err != nil {
+				return err
+			}
+		}
 	}
 	if _, err := s.resolveLayerList(layerIDs); err != nil {
 		return err
@@ -185,12 +193,7 @@ func (s *Stack) Validate() error {
 		return fmt.Errorf("at least one pod must be defined")
 	}
 
-	exportOwners := make(map[string]string)
-	brokerReservedExports := map[string]bool{
-		"tooldock-available": true,
-		"tooldock-mount":     true,
-		"tooldock-unmount":   true,
-	}
+	var defaultActivePods []string
 	for _, podID := range sortedKeys(s.Pods) {
 		if podID == "broker" {
 			return fmt.Errorf("pod id %q is reserved for tooldock-broker", podID)
@@ -201,6 +204,14 @@ func (s *Stack) Validate() error {
 		}
 		if pod.Sharing != "" && pod.Sharing != "shared" && pod.Sharing != "exclusive" {
 			return fmt.Errorf("pod %q: sharing must be 'shared' or 'exclusive', got %q", podID, pod.Sharing)
+		}
+		for _, acc := range pod.AcceptsLayers {
+			if acc == "*" {
+				continue
+			}
+			if _, ok := s.Layers[acc]; !ok {
+				return fmt.Errorf("pod %q: accepts_layers references unknown layer %q", podID, acc)
+			}
 		}
 		if _, err := s.ResolvePodLayers(podID); err != nil {
 			return fmt.Errorf("pod %q: %w", podID, err)
@@ -217,43 +228,326 @@ func (s *Stack) Validate() error {
 			}
 		}
 		for _, exp := range pod.Exports {
-			if strings.TrimSpace(exp.Name) == "" {
-				return fmt.Errorf("pod %q: export name is required", podID)
+			if err := validateExportSpec("pod", podID, exp); err != nil {
+				return err
 			}
-			if strings.Contains(exp.Name, "/") {
-				return fmt.Errorf("pod %q: export name %q cannot contain '/'", podID, exp.Name)
-			}
-			if toolbus.ReservedCommands[exp.Name] || brokerReservedExports[exp.Name] {
-				return fmt.Errorf("pod %q: export name %q is reserved by ToolBus", podID, exp.Name)
-			}
-			if strings.TrimSpace(exp.Bin) == "" {
-				return fmt.Errorf("pod %q export %q: bin is required", podID, exp.Name)
-			}
+		}
+		if pod.Autostart == nil || *pod.Autostart {
+			defaultActivePods = append(defaultActivePods, podID)
+		}
+	}
+	if err := s.ValidateExportConflicts(defaultActivePods, nil); err != nil {
+		return err
+	}
+	return nil
+}
+
+var brokerReservedExports = map[string]bool{
+	"tooldock-available": true,
+	"tooldock-mount":     true,
+	"tooldock-unmount":   true,
+}
+
+func validateExportSpec(ownerKind, ownerID string, exp protocol.ExportSpec) error {
+	if strings.TrimSpace(exp.Name) == "" {
+		return fmt.Errorf("%s %q: export name is required", ownerKind, ownerID)
+	}
+	if strings.Contains(exp.Name, "/") {
+		return fmt.Errorf("%s %q: export name %q cannot contain '/'", ownerKind, ownerID, exp.Name)
+	}
+	if toolbus.ReservedCommands[exp.Name] || brokerReservedExports[exp.Name] {
+		return fmt.Errorf("%s %q: export name %q is reserved by ToolBus", ownerKind, ownerID, exp.Name)
+	}
+	if strings.TrimSpace(exp.Bin) == "" {
+		return fmt.Errorf("%s %q export %q: bin is required", ownerKind, ownerID, exp.Name)
+	}
+	return nil
+}
+
+// EffectivePodExports returns the merged exports for podID: exports from resolvedLayers
+// in topological order, followed by pod.Exports. Later layers override earlier layers and
+// pod.Exports override any layer export with the same name (preserving first-seen order).
+func (s *Stack) EffectivePodExports(podID string, resolvedLayers []ResolvedLayer) []protocol.ExportSpec {
+	pod := s.Pods[podID]
+	var out []protocol.ExportSpec
+	indexByName := make(map[string]int)
+
+	addExport := func(exp protocol.ExportSpec) {
+		if idx, exists := indexByName[exp.Name]; exists {
+			out[idx] = exp
+			return
+		}
+		indexByName[exp.Name] = len(out)
+		out = append(out, exp)
+	}
+
+	for _, rl := range resolvedLayers {
+		for _, exp := range rl.Spec.Exports {
+			addExport(exp)
+		}
+	}
+	for _, exp := range pod.Exports {
+		addExport(exp)
+	}
+	return out
+}
+
+// ValidateExportConflicts verifies there are no duplicate export names across the given
+// active pod set (accounting for layer-owned exports and any extraRequires).
+// When toolbus.conflict_policy is not "error", conflicts are permitted.
+func (s *Stack) ValidateExportConflicts(podIDs []string, extraRequires map[string][]string) error {
+	if s.Toolbus.ConflictPolicy != "error" {
+		return nil
+	}
+	sortedPods := append([]string(nil), podIDs...)
+	sort.Strings(sortedPods)
+
+	exportOwners := make(map[string]string)
+	for _, podID := range sortedPods {
+		var extra []string
+		if extraRequires != nil {
+			extra = extraRequires[podID]
+		}
+		resolvedLayers, err := s.ResolvePodLayersWithExtra(podID, extra)
+		if err != nil {
+			return fmt.Errorf("pod %q: %w", podID, err)
+		}
+		for _, exp := range s.EffectivePodExports(podID, resolvedLayers) {
 			if prevPod, exists := exportOwners[exp.Name]; exists && prevPod != podID {
-				if s.Toolbus.ConflictPolicy == "error" {
-					return fmt.Errorf("export name conflict %q between pod %q and pod %q", exp.Name, prevPod, podID)
-				}
-			} else {
-				exportOwners[exp.Name] = podID
+				return fmt.Errorf("export name conflict %q between pod %q and pod %q", exp.Name, prevPod, podID)
 			}
+			exportOwners[exp.Name] = podID
 		}
 	}
 	return nil
 }
 
+// LayerRoots returns the sorted transitive DAG root layer IDs for layerID
+// (layers in its transitive closure with no requires; if layerID itself has no requires, returns [layerID]).
+func (s *Stack) LayerRoots(layerID string) ([]string, error) {
+	if _, ok := s.Layers[layerID]; !ok {
+		return nil, fmt.Errorf("unknown layer %q", layerID)
+	}
+	resolved, err := s.resolveLayerList([]string{layerID})
+	if err != nil {
+		return nil, err
+	}
+	var roots []string
+	for _, rl := range resolved {
+		if len(rl.Spec.Requires) == 0 {
+			roots = append(roots, rl.ID)
+		}
+	}
+	sort.Strings(roots)
+	return roots, nil
+}
+
+func podAcceptsLayer(pod PodSpec, layerID string, roots []string) bool {
+	if len(pod.AcceptsLayers) == 0 {
+		return false
+	}
+	accepted := make(map[string]bool, len(pod.AcceptsLayers))
+	for _, entry := range pod.AcceptsLayers {
+		accepted[entry] = true
+	}
+	if accepted["*"] || accepted[layerID] {
+		return true
+	}
+	if len(roots) == 0 {
+		return false
+	}
+	for _, r := range roots {
+		if !accepted[r] {
+			return false
+		}
+	}
+	return true
+}
+
+// PlanLayerAttachments resolves dynamic --layers arguments (<layer> or <pod>:<layer>,
+// comma-separated) against activePods using declarative pod accepts_layers compatibility
+// and layer_host_priority placement rules.
+func (s *Stack) PlanLayerAttachments(activePods []string, layerArgs []string) ([]string, map[string][]string, error) {
+	activeSet := make(map[string]bool, len(activePods))
+	for _, podID := range activePods {
+		if _, ok := s.Pods[podID]; !ok {
+			return nil, nil, fmt.Errorf("unknown active pod %q", podID)
+		}
+		activeSet[podID] = true
+	}
+
+	type explicitBinding struct {
+		podID   string
+		layerID string
+	}
+	var explicit []explicitBinding
+	var implicit []string
+
+	for _, raw := range layerArgs {
+		for _, tok := range strings.Split(raw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if podID, layerID, hasColon := strings.Cut(tok, ":"); hasColon {
+				podID = strings.TrimSpace(podID)
+				layerID = strings.TrimSpace(layerID)
+				if podID == "" || layerID == "" {
+					return nil, nil, fmt.Errorf("invalid layer attachment %q (expected <layer> or <pod>:<layer>)", tok)
+				}
+				explicit = append(explicit, explicitBinding{podID: podID, layerID: layerID})
+			} else {
+				implicit = append(implicit, tok)
+			}
+		}
+	}
+
+	extraRequires := make(map[string][]string)
+	extraSeen := make(map[string]map[string]bool)
+	addExtra := func(podID, layerID string) {
+		if extraSeen[podID] == nil {
+			extraSeen[podID] = make(map[string]bool)
+		}
+		if extraSeen[podID][layerID] {
+			return
+		}
+		extraSeen[podID][layerID] = true
+		extraRequires[podID] = append(extraRequires[podID], layerID)
+	}
+
+	// Process explicit <pod>:<layer> bindings first so explicitly targeted pods are
+	// considered active when placing subsequent implicit layers.
+	for _, b := range explicit {
+		pod, ok := s.Pods[b.podID]
+		if !ok {
+			return nil, nil, fmt.Errorf("unknown pod %q in layer attachment %q", b.podID, b.podID+":"+b.layerID)
+		}
+		if _, ok := s.Layers[b.layerID]; !ok {
+			return nil, nil, fmt.Errorf("unknown layer %q in layer attachment %q", b.layerID, b.podID+":"+b.layerID)
+		}
+		roots, err := s.LayerRoots(b.layerID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(pod.AcceptsLayers) > 0 && !podAcceptsLayer(pod, b.layerID, roots) {
+			return nil, nil, fmt.Errorf("pod %q is not compatible with layer %q (roots: %v; accepts_layers: %v)", b.podID, b.layerID, roots, pod.AcceptsLayers)
+		}
+		activeSet[b.podID] = true
+		addExtra(b.podID, b.layerID)
+	}
+
+	allPodIDs := sortedKeys(s.Pods)
+	for _, layerID := range implicit {
+		if _, ok := s.Layers[layerID]; !ok {
+			return nil, nil, fmt.Errorf("unknown layer %q", layerID)
+		}
+		roots, err := s.LayerRoots(layerID)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		// 1. Prefer already-active compatible pods (highest layer_host_priority wins).
+		var compatActive []string
+		for _, pid := range sortedKeys(activeSet) {
+			if podAcceptsLayer(s.Pods[pid], layerID, roots) {
+				compatActive = append(compatActive, pid)
+			}
+		}
+		if len(compatActive) == 1 {
+			addExtra(compatActive[0], layerID)
+			continue
+		}
+		if len(compatActive) > 1 {
+			bestPrio := s.Pods[compatActive[0]].LayerHostPriority
+			var best []string
+			for _, pid := range compatActive {
+				prio := s.Pods[pid].LayerHostPriority
+				if prio > bestPrio {
+					bestPrio = prio
+					best = []string{pid}
+				} else if prio == bestPrio {
+					best = append(best, pid)
+				}
+			}
+			if len(best) > 1 {
+				return nil, nil, fmt.Errorf("ambiguous active host pod for layer %q: pods %v tie at layer_host_priority=%d (disambiguate with <pod>:%s or set distinct layer_host_priority)", layerID, best, bestPrio, layerID)
+			}
+			addExtra(best[0], layerID)
+			continue
+		}
+
+		// 2. No active pod is compatible: auto-activate the lowest-priority compatible fallback pod.
+		var compatAll []string
+		for _, pid := range allPodIDs {
+			if podAcceptsLayer(s.Pods[pid], layerID, roots) {
+				compatAll = append(compatAll, pid)
+			}
+		}
+		if len(compatAll) == 0 {
+			return nil, nil, fmt.Errorf("layer %q (roots: %v) has no compatible host pod declaring accepts_layers", layerID, roots)
+		}
+		bestPrio := s.Pods[compatAll[0]].LayerHostPriority
+		var best []string
+		for _, pid := range compatAll {
+			prio := s.Pods[pid].LayerHostPriority
+			if prio < bestPrio {
+				bestPrio = prio
+				best = []string{pid}
+			} else if prio == bestPrio {
+				best = append(best, pid)
+			}
+		}
+		if len(best) > 1 {
+			return nil, nil, fmt.Errorf("ambiguous fallback host pod for layer %q: pods %v tie at layer_host_priority=%d (disambiguate with <pod>:%s or set distinct layer_host_priority)", layerID, best, bestPrio, layerID)
+		}
+		chosen := best[0]
+		activeSet[chosen] = true
+		addExtra(chosen, layerID)
+	}
+
+	finalPods := sortedKeys(activeSet)
+	for _, podID := range sortedKeys(extraRequires) {
+		if _, err := s.ResolvePodLayersWithExtra(podID, extraRequires[podID]); err != nil {
+			return nil, nil, fmt.Errorf("pod %q: %w", podID, err)
+		}
+	}
+	return finalPods, extraRequires, nil
+}
+
 // ResolvePodLayers returns the transitively required layers for podID in topological order
 // (base dependencies first, dependent layers after), and verifies there are no mount target collisions.
 func (s *Stack) ResolvePodLayers(podID string) ([]ResolvedLayer, error) {
+	return s.ResolvePodLayersWithExtra(podID, nil)
+}
+
+// ResolvePodLayersWithExtra resolves pod.Requires merged with extraRequires in topological order
+// with diamond deduplication and mount_target collision detection.
+func (s *Stack) ResolvePodLayersWithExtra(podID string, extraRequires []string) ([]ResolvedLayer, error) {
 	pod, ok := s.Pods[podID]
 	if !ok {
 		return nil, fmt.Errorf("unknown pod %q", podID)
 	}
+	combined := make([]string, 0, len(pod.Requires)+len(extraRequires))
+	seen := make(map[string]bool, len(pod.Requires)+len(extraRequires))
 	for _, dep := range pod.Requires {
 		if _, exists := s.Layers[dep]; !exists {
 			return nil, fmt.Errorf("requires unknown layer %q", dep)
 		}
+		if !seen[dep] {
+			seen[dep] = true
+			combined = append(combined, dep)
+		}
 	}
-	resolved, err := s.resolveLayerList(pod.Requires)
+	for _, dep := range extraRequires {
+		if _, exists := s.Layers[dep]; !exists {
+			return nil, fmt.Errorf("requires unknown layer %q", dep)
+		}
+		if !seen[dep] {
+			seen[dep] = true
+			combined = append(combined, dep)
+		}
+	}
+	resolved, err := s.resolveLayerList(combined)
 	if err != nil {
 		return nil, err
 	}
