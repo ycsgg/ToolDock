@@ -37,11 +37,12 @@ type WorkspaceSpec struct {
 }
 
 type BrokerSpec struct {
-	Enabled         bool `yaml:"enabled,omitempty"`
-	Lazy            bool `yaml:"lazy,omitempty"`
-	MaxActivePods   int  `yaml:"max_active_pods,omitempty"`
-	MountTimeoutSec int  `yaml:"mount_timeout_sec,omitempty"`
-	IdleTimeoutSec  int  `yaml:"idle_timeout_sec,omitempty"`
+	Enabled         bool  `yaml:"enabled,omitempty"`
+	Lazy            bool  `yaml:"lazy,omitempty"`
+	MaxActivePods   int   `yaml:"max_active_pods,omitempty"`
+	MountTimeoutSec int   `yaml:"mount_timeout_sec,omitempty"`
+	IdleTimeoutSec  int   `yaml:"idle_timeout_sec,omitempty"`
+	CleanupOnExit   *bool `yaml:"cleanup_on_exit,omitempty"`
 }
 
 type ToolbusSpec struct {

@@ -74,6 +74,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	cfgPath := flag.String("config", "/etc/tooldock/broker.json", "path to broker config json")
 	cleanupOnExit := flag.Bool("cleanup-on-exit", false, "stop and remove all broker-managed dynamic pods on SIGTERM")
+	healthcheck := flag.Bool("healthcheck", false, "verify broker socket and catalog readiness and exit")
 	flag.Parse()
 
 	raw, err := os.ReadFile(*cfgPath)
@@ -86,7 +87,15 @@ func main() {
 	}
 	applyDefaults(&cfg)
 
-	b := newBroker(cfg, *cleanupOnExit)
+	if *healthcheck {
+		if err := checkBrokerReady(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "tool-broker healthcheck: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	b := newBroker(cfg, *cleanupOnExit || cfg.CleanupOnExit)
 	if err := b.run(); err != nil {
 		log.Fatalf("tool-broker: %v", err)
 	}
@@ -754,18 +763,26 @@ func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireL
 		})
 	}
 
-	labels := map[string]string{
-		"tooldock.managed":  "true",
-		"tooldock.project":  b.cfg.Project,
-		"tooldock.pod":      instancePodID,
-		"tooldock.base_pod": spec.Pod,
+	labels := make(map[string]string, len(spec.Labels)+5)
+	for k, v := range spec.Labels {
+		labels[k] = v
 	}
+	labels["tooldock.managed"] = "true"
+	labels["tooldock.project"] = b.cfg.Project
+	labels["tooldock.pod"] = instancePodID
+	labels["tooldock.base_pod"] = spec.Pod
 	if isExclusive {
 		labels["tooldock.client"] = clientID
 	}
 
+	var envList []string
+	if len(spec.Env) > 0 {
+		envList = toolbus.MapToEnviron(spec.Env)
+	}
+
 	createReq := dockerapi.CreateContainerRequest{
 		Image:      spec.Image,
+		Env:        envList,
 		Entrypoint: entrypoint,
 		WorkingDir: spec.WorkingDir,
 		Labels:     labels,
@@ -775,6 +792,7 @@ func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireL
 			SecurityOpt: spec.SecurityOpt,
 			ShmSize:     spec.ShmSizeBytes,
 			NetworkMode: spec.NetworkMode,
+			ExtraHosts:  spec.ExtraHosts,
 			Mounts:      mounts,
 		},
 	}
@@ -793,6 +811,23 @@ func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireL
 	containerID, err := b.docker.CreateContainer(ctx, containerName, spec.Platform, createReq)
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
+	}
+	if spec.NetworkMode == "" && len(spec.ExtraNetworks) > 0 {
+		seenNets := map[string]bool{}
+		if spec.ComposeNetwork != "" {
+			seenNets[spec.ComposeNetwork] = true
+		}
+		for _, netName := range spec.ExtraNetworks {
+			netName = strings.TrimSpace(netName)
+			if netName == "" || seenNets[netName] {
+				continue
+			}
+			seenNets[netName] = true
+			if err := b.docker.ConnectNetwork(ctx, netName, containerID, []string{serviceAlias}); err != nil {
+				_ = b.docker.RemoveContainer(context.Background(), containerID, true)
+				return fmt.Errorf("connect container to extra network %q: %w", netName, err)
+			}
+		}
 	}
 	if err := b.docker.StartContainer(ctx, containerID); err != nil {
 		_ = b.docker.RemoveContainer(context.Background(), containerID, true)
@@ -1081,11 +1116,37 @@ func (b *broker) cleanupManagedContainers() {
 		log.Printf("tool-broker: list managed containers on shutdown: %v", err)
 		return
 	}
+	var wg sync.WaitGroup
 	for _, c := range list {
-		log.Printf("tool-broker: stopping managed container %s", c.ID[:min(12, len(c.ID))])
-		_ = b.docker.StopContainer(ctx, c.ID, 3)
-		_ = b.docker.RemoveContainer(ctx, c.ID, true)
+		cid := c.ID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			log.Printf("tool-broker: stopping managed container %s", cid[:min(12, len(cid))])
+			_ = b.docker.StopContainer(ctx, cid, 2)
+			_ = b.docker.RemoveContainer(ctx, cid, true)
+		}()
 	}
+	wg.Wait()
+}
+
+func checkBrokerReady(cfg protocol.BrokerConfig) error {
+	sock := filepath.Join(cfg.SocketDir, brokerPodID+".sock")
+	if !toolbus.IsSocketAlive(sock) {
+		return fmt.Errorf("broker socket %s not alive", sock)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.SocketDir, "catalog.json")); err != nil {
+		return fmt.Errorf("catalog.json not ready: %w", err)
+	}
+	for _, p := range cfg.Pods {
+		if p.Lazy {
+			if _, err := os.Stat(filepath.Join(cfg.SocketDir, "lazy.json")); err != nil {
+				return fmt.Errorf("lazy.json not ready: %w", err)
+			}
+			break
+		}
+	}
+	return nil
 }
 
 func (b *broker) activePodSet() map[string]bool {

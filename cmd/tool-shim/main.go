@@ -235,7 +235,7 @@ func wakeLazyPod(brokerSocket, targetPod, clientID string) error {
 		return fmt.Errorf("dial broker %s: %w", brokerSocket, err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(45 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

@@ -172,6 +172,7 @@ func cmdRender(args []string) (*render.Result, error) {
 	withBroker := fs.Bool("with-broker", false, "enable tooldock-broker sidecar for self-service on-demand mounting")
 	lazy := fs.Bool("lazy", false, "opt-in transparent cold-start via tooldock-broker (disabled by default; implies --with-broker)")
 	idleTimeout := fs.Int("idle-timeout", 0, "auto-unmount dynamically mounted pods after N idle seconds (0 = disabled)")
+	scopeBroker := fs.Bool("scope-broker", false, "restrict broker whitelist strictly to selected pods (+ auto-activated layer hosts) and omit broker when 0 selected pods are lazy")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -191,14 +192,15 @@ func cmdRender(args []string) (*render.Result, error) {
 	}
 
 	res, err := render.Render(s, render.Options{
-		SpecDir:        filepath.Dir(*file),
-		OutDir:         *outDir,
-		PodFilter:      filter,
-		Layers:         layerArgs,
-		NoHarness:      *noHarness,
-		WithBroker:     *withBroker,
-		Lazy:           *lazy,
-		IdleTimeoutSec: *idleTimeout,
+		SpecDir:             filepath.Dir(*file),
+		OutDir:              *outDir,
+		PodFilter:           filter,
+		Layers:              layerArgs,
+		NoHarness:           *noHarness,
+		WithBroker:          *withBroker,
+		Lazy:                *lazy,
+		IdleTimeoutSec:      *idleTimeout,
+		BrokerScopeSelected: *scopeBroker,
 	})
 	if err != nil {
 		return nil, err

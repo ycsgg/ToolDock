@@ -70,11 +70,15 @@ type BrokerPodSpec struct {
 	IdleTimeoutSec int               `json:"idle_timeout_sec,omitempty"`
 	Entrypoint     []string          `json:"entrypoint"`
 	WorkingDir     string            `json:"working_dir"`
+	Env            map[string]string `json:"env,omitempty"`
 	CapAdd         []string          `json:"cap_add,omitempty"`
 	SecurityOpt    []string          `json:"security_opt,omitempty"`
 	ShmSizeBytes   int64             `json:"shm_size_bytes,omitempty"`
 	NetworkMode    string            `json:"network_mode,omitempty"`
 	ComposeNetwork string            `json:"compose_network,omitempty"`
+	ExtraNetworks  []string          `json:"extra_networks,omitempty"`
+	ExtraHosts     []string          `json:"extra_hosts,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
 	Mounts         []BrokerMountSpec `json:"mounts"`
 	Layers         []string          `json:"layers,omitempty"`
 	Exports        []CatalogExport   `json:"exports,omitempty"`
@@ -93,6 +97,7 @@ type BrokerConfig struct {
 	IdleTimeoutSec  int                      `json:"idle_timeout_sec,omitempty"`
 	DockerSocket    string                   `json:"docker_socket,omitempty"`
 	MountTimeoutSec int                      `json:"mount_timeout_sec,omitempty"`
+	CleanupOnExit   bool                     `json:"cleanup_on_exit,omitempty"`
 	Pods            map[string]BrokerPodSpec `json:"pods"`
 }
 

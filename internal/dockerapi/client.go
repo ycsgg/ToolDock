@@ -53,6 +53,7 @@ type HostConfig struct {
 	SecurityOpt []string `json:"SecurityOpt,omitempty"`
 	ShmSize     int64    `json:"ShmSize,omitempty"`
 	NetworkMode string   `json:"NetworkMode,omitempty"`
+	ExtraHosts  []string `json:"ExtraHosts,omitempty"`
 	Mounts      []Mount  `json:"Mounts,omitempty"`
 }
 
@@ -66,6 +67,7 @@ type NetworkingConfig struct {
 
 type CreateContainerRequest struct {
 	Image            string            `json:"Image"`
+	Env              []string          `json:"Env,omitempty"`
 	Entrypoint       []string          `json:"Entrypoint,omitempty"`
 	WorkingDir       string            `json:"WorkingDir,omitempty"`
 	Labels           map[string]string `json:"Labels,omitempty"`
@@ -117,6 +119,21 @@ func (c *Client) CreateContainer(ctx context.Context, name, platform string, req
 
 func (c *Client) StartContainer(ctx context.Context, idOrName string) error {
 	return c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(idOrName)+"/start", nil, nil)
+}
+
+type connectNetworkRequest struct {
+	Container      string            `json:"Container"`
+	EndpointConfig *EndpointSettings `json:"EndpointConfig,omitempty"`
+}
+
+func (c *Client) ConnectNetwork(ctx context.Context, network, container string, aliases []string) error {
+	req := connectNetworkRequest{
+		Container: container,
+	}
+	if len(aliases) > 0 {
+		req.EndpointConfig = &EndpointSettings{Aliases: aliases}
+	}
+	return c.doJSON(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/connect", req, nil)
 }
 
 func (c *Client) StopContainer(ctx context.Context, idOrName string, timeoutSec int) error {

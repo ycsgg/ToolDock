@@ -490,3 +490,190 @@ func TestRenderAutoSelectArchitectureAndCrossArchHarness(t *testing.T) {
 		t.Fatalf("native pod config platform=%q harness_arch=%q, want linux/amd64 and linux/arm64", nativeCfg.Platform, nativeCfg.HarnessArch)
 	}
 }
+
+func TestRenderBrokerScopeSelectedAndLazySplit(t *testing.T) {
+	s := makeComposableStack()
+	s.Toolbus.Broker = &spec.BrokerSpec{
+		Enabled:        true,
+		Lazy:           true,
+		IdleTimeoutSec: 180,
+	}
+	py := s.Pods["py-tools"]
+	py.Lazy = boolPtr(false)
+	s.Pods["py-tools"] = py
+
+	pwn := s.Pods["pwn"]
+	pwn.Lazy = boolPtr(false)
+	s.Pods["pwn"] = pwn
+
+	re := s.Pods["re"]
+	re.Lazy = boolPtr(false)
+	s.Pods["re"] = re
+
+	s.Pods["sage"] = spec.PodSpec{
+		Image:          "example/pod-sage:1",
+		Lazy:           boolPtr(true),
+		IdleTimeoutSec: 300,
+		Exports:        []protocol.ExportSpec{{Name: "sage", Bin: "/usr/bin/sage"}},
+	}
+	s.Pods["browser"] = spec.PodSpec{
+		Image:          "example/pod-browser:1",
+		Sharing:        "exclusive",
+		Lazy:           boolPtr(true),
+		IdleTimeoutSec: 240,
+		ShmSize:        "1gb",
+		Exports:        []protocol.ExportSpec{{Name: "browser-dump", Bin: "/usr/bin/chromium"}},
+	}
+	s.Pods["qemu"] = spec.PodSpec{
+		Image:          "example/pod-qemu:1",
+		Lazy:           boolPtr(true),
+		IdleTimeoutSec: 180,
+		Exports:        []protocol.ExportSpec{{Name: "qemu-x86_64", Bin: "/usr/bin/qemu-x86_64"}},
+	}
+	s.ApplyDefaults()
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// Subtest 1: Mixed eager (pwn) + lazy (browser, sage); unselected qemu MUST NOT leak.
+	t.Run("MixedEagerAndLazyStrictScope", func(t *testing.T) {
+		outDir := t.TempDir()
+		res, err := Render(s, Options{
+			SpecDir:             outDir,
+			OutDir:              outDir,
+			PodFilter:           []string{"pwn,browser,sage"},
+			Layers:              []string{"pkg-crypto-py"},
+			IdleTimeoutSec:      15,
+			BrokerScopeSelected: true,
+			NoHarness:           true,
+		})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if strings.Join(res.RenderedPods, ",") != "pwn" {
+			t.Fatalf("expected only eager [pwn] in static RenderedPods, got %v", res.RenderedPods)
+		}
+		if res.BrokerPath == "" {
+			t.Fatalf("expected broker.json rendered when lazy pods are selected")
+		}
+
+		// Compose should contain ONLY pod-pwn and tooldock-broker (0 browser/sage/qemu services).
+		rawCompose, _ := os.ReadFile(res.ComposePath)
+		var cf composeFile
+		if err := yaml.Unmarshal(rawCompose, &cf); err != nil {
+			t.Fatalf("unmarshal compose: %v", err)
+		}
+		if len(cf.Services) != 2 {
+			t.Fatalf("expected 2 compose services (pod-pwn + tooldock-broker), got %v", cf.Services)
+		}
+		if _, ok := cf.Services["pod-pwn"]; !ok {
+			t.Fatalf("missing pod-pwn in compose")
+		}
+		if _, ok := cf.Services["tooldock-broker"]; !ok {
+			t.Fatalf("missing tooldock-broker in compose")
+		}
+
+		// Broker whitelist must contain ONLY browser, pwn, sage — NOT qemu or re or py-tools!
+		rawBroker, _ := os.ReadFile(res.BrokerPath)
+		var bcfg protocol.BrokerConfig
+		if err := json.Unmarshal(rawBroker, &bcfg); err != nil {
+			t.Fatalf("unmarshal broker: %v", err)
+		}
+		if !bcfg.CleanupOnExit {
+			t.Fatalf("expected CleanupOnExit=true by default")
+		}
+		if bcfg.IdleTimeoutSec != 15 {
+			t.Fatalf("expected broker IdleTimeoutSec=15, got %d", bcfg.IdleTimeoutSec)
+		}
+		if _, leaked := bcfg.Pods["qemu"]; leaked {
+			t.Fatalf("unselected pod qemu leaked into broker.json!")
+		}
+		if _, leaked := bcfg.Pods["re"]; leaked {
+			t.Fatalf("unselected pod re leaked into broker.json!")
+		}
+		if !bcfg.Pods["browser"].Lazy || bcfg.Pods["browser"].ShmSizeBytes != 1024*1024*1024 || bcfg.Pods["browser"].IdleTimeoutSec != 15 {
+			t.Fatalf("unexpected browser broker spec: %+v", bcfg.Pods["browser"])
+		}
+		if !bcfg.Pods["sage"].Lazy || bcfg.Pods["sage"].IdleTimeoutSec != 15 {
+			t.Fatalf("unexpected sage broker spec: %+v", bcfg.Pods["sage"])
+		}
+		if bcfg.Pods["pwn"].Lazy {
+			t.Fatalf("expected pwn to remain eager (Lazy=false) in broker.json")
+		}
+
+		// Planned catalog must include BOTH eager pwn tools AND lazy browser/sage tools (and NOT qemu).
+		cat := readCatalog(t, res.CatalogPath)
+		toolPods := map[string]string{}
+		for _, tool := range cat.Tools {
+			toolPods[tool.Name] = tool.Pod
+		}
+		if toolPods["gdb"] != "pwn" || toolPods["crypto-tool"] != "pwn" || toolPods["sage"] != "sage" || toolPods["browser-dump"] != "browser" {
+			t.Fatalf("planned catalog missing expected eager/lazy tools: %+v", toolPods)
+		}
+		if _, leaked := toolPods["qemu-x86_64"]; leaked {
+			t.Fatalf("unselected qemu-x86_64 leaked into catalog.json!")
+		}
+	})
+
+	// Subtest 2: Eager-only / layer-only fallback omits broker completely (zero docker.sock!).
+	t.Run("EagerOnlyOmitsBroker", func(t *testing.T) {
+		outDir := t.TempDir()
+		res, err := Render(s, Options{
+			SpecDir:             outDir,
+			OutDir:              outDir,
+			PodFilter:           []string{"none"},
+			Layers:              []string{"pkg-crypto-py"},
+			BrokerScopeSelected: true,
+			NoHarness:           true,
+		})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if strings.Join(res.RenderedPods, ",") != "py-tools" {
+			t.Fatalf("expected [py-tools], got %v", res.RenderedPods)
+		}
+		if res.BrokerPath != "" {
+			t.Fatalf("expected broker omitted when 0 lazy pods selected, got %s", res.BrokerPath)
+		}
+	})
+
+	// Subtest 3: Lazy pod hosting dynamic layers (pwn forced lazy + layers: pkg-crypto-py).
+	t.Run("LazyPodHostsDynamicLayers", func(t *testing.T) {
+		s2 := *s
+		s2.Pods = map[string]spec.PodSpec{}
+		for k, v := range s.Pods {
+			v.Lazy = boolPtr(true)
+			s2.Pods[k] = v
+		}
+		outDir := t.TempDir()
+		res, err := Render(&s2, Options{
+			SpecDir:             outDir,
+			OutDir:              outDir,
+			PodFilter:           []string{"pwn"},
+			Layers:              []string{"pkg-crypto-py"},
+			BrokerScopeSelected: true,
+			NoHarness:           true,
+		})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		if len(res.RenderedPods) != 0 {
+			t.Fatalf("expected 0 static pods when pwn is lazy, got %v", res.RenderedPods)
+		}
+		rawBroker, _ := os.ReadFile(res.BrokerPath)
+		var bcfg protocol.BrokerConfig
+		if err := json.Unmarshal(rawBroker, &bcfg); err != nil {
+			t.Fatalf("unmarshal broker: %v", err)
+		}
+		pwnSpec, ok := bcfg.Pods["pwn"]
+		if !ok || !pwnSpec.Lazy {
+			t.Fatalf("expected lazy pwn in broker.json, got %+v", bcfg.Pods)
+		}
+		if strings.Join(pwnSpec.Layers, ",") != "rt-python312,pkg-crypto-py" {
+			t.Fatalf("expected dynamic layer attached to lazy pwn, got layers=%v", pwnSpec.Layers)
+		}
+		if _, hasFallback := bcfg.Pods["py-tools"]; hasFallback {
+			t.Fatalf("py-tools should not have been auto-activated when lazy pwn accepts rt-python312")
+		}
+	})
+}

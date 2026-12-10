@@ -18,14 +18,15 @@ import (
 )
 
 type Options struct {
-	SpecDir        string
-	OutDir         string
-	PodFilter      []string // optional subset of pods to start statically ("none" starts 0 static pods)
-	Layers         []string // optional dynamic layer attachments (<layer> or <pod>:<layer>, comma-separated)
-	NoHarness      bool
-	WithBroker     bool
-	Lazy           bool // implies WithBroker; enables transparent cold-start for non-autostart pods
-	IdleTimeoutSec int  // optional override for broker idle pod auto-reclaim (seconds)
+	SpecDir             string
+	OutDir              string
+	PodFilter           []string // optional subset of pods to start statically ("none" starts 0 static pods)
+	Layers              []string // optional dynamic layer attachments (<layer> or <pod>:<layer>, comma-separated)
+	NoHarness           bool
+	WithBroker          bool
+	Lazy                bool // implies WithBroker; enables transparent cold-start for non-autostart pods
+	IdleTimeoutSec      int  // optional override for broker idle pod auto-reclaim (seconds)
+	BrokerScopeSelected bool // scope broker whitelist strictly to selected pods (+ auto-activated layer hosts); omit broker if no selected pods are lazy
 }
 
 type Result struct {
@@ -82,19 +83,45 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 	globalLazy := opts.Lazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Lazy)
 	brokerEnabled := opts.WithBroker || globalLazy || (s.Toolbus.Broker != nil && s.Toolbus.Broker.Enabled)
 
-	staticPods, err := SelectStaticPods(s, opts.PodFilter, globalLazy)
-	if err != nil {
-		return nil, err
-	}
-	var extraRequires map[string][]string
-	if len(opts.Layers) > 0 {
-		staticPods, extraRequires, err = s.PlanLayerAttachments(staticPods, opts.Layers)
+	var selectedPods []string
+	var err error
+	if len(opts.PodFilter) == 0 && opts.BrokerScopeSelected {
+		for _, id := range allSortedPods(s) {
+			pod := s.Pods[id]
+			if pod.Autostart != nil && !*pod.Autostart {
+				continue
+			}
+			selectedPods = append(selectedPods, id)
+		}
+	} else {
+		selectedPods, err = SelectStaticPods(s, opts.PodFilter, globalLazy)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if err := s.ValidateExportConflicts(staticPods, extraRequires); err != nil {
+	var extraRequires map[string][]string
+	if len(opts.Layers) > 0 {
+		selectedPods, extraRequires, err = s.PlanLayerAttachments(selectedPods, opts.Layers)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := s.ValidateExportConflicts(selectedPods, extraRequires); err != nil {
 		return nil, err
+	}
+
+	// Split selectedPods into static (eager compose services) vs lazy (broker-managed cold-start).
+	var staticPods []string
+	lazySelectedSet := make(map[string]bool)
+	for _, id := range selectedPods {
+		if isPodLazy(s.Pods[id], globalLazy, brokerEnabled) {
+			lazySelectedSet[id] = true
+		} else {
+			staticPods = append(staticPods, id)
+		}
+	}
+	if opts.BrokerScopeSelected && len(lazySelectedSet) == 0 {
+		brokerEnabled = false
 	}
 
 	if err := os.MkdirAll(filepath.Join(opts.OutDir, "configs"), 0o755); err != nil {
@@ -109,8 +136,12 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 	allPods := allSortedPods(s)
 	podsToConfig := staticPods
 	if brokerEnabled {
-		// Broker whitelists all pods declared in tooldock.yaml so any pod can be mounted on demand.
-		podsToConfig = allPods
+		if opts.BrokerScopeSelected {
+			podsToConfig = selectedPods
+		} else {
+			// Broker whitelists all pods declared in tooldock.yaml so any pod can be mounted on demand.
+			podsToConfig = allPods
+		}
 	}
 
 	busVolKey := "toolbus-bus"
@@ -176,12 +207,16 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		maxActive := 0
 		mountTimeout := 30
 		idleTimeout := 0
+		cleanupOnExit := true
 		if s.Toolbus.Broker != nil {
 			maxActive = s.Toolbus.Broker.MaxActivePods
 			if s.Toolbus.Broker.MountTimeoutSec > 0 {
 				mountTimeout = s.Toolbus.Broker.MountTimeoutSec
 			}
 			idleTimeout = s.Toolbus.Broker.IdleTimeoutSec
+			if s.Toolbus.Broker.CleanupOnExit != nil {
+				cleanupOnExit = *s.Toolbus.Broker.CleanupOnExit
+			}
 		}
 		if opts.IdleTimeoutSec > 0 {
 			idleTimeout = opts.IdleTimeoutSec
@@ -198,10 +233,12 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			IdleTimeoutSec:  idleTimeout,
 			DockerSocket:    "/var/run/docker.sock",
 			MountTimeoutSec: mountTimeout,
-			Pods:            make(map[string]protocol.BrokerPodSpec, len(allPods)),
+			CleanupOnExit:   cleanupOnExit,
+			Pods:            make(map[string]protocol.BrokerPodSpec, len(podsToConfig)),
 		}
 	}
 
+	plannedToolsSeen := make(map[string]bool)
 	var dependServices []string
 	for _, podID := range podsToConfig {
 		pod := s.Pods[podID]
@@ -308,13 +345,14 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 				bMounts = append(bMounts, bm)
 			}
 
-			podLazy := globalLazy
-			if pod.Lazy != nil {
-				podLazy = *pod.Lazy
-			}
+			podLazy := isPodLazy(pod, globalLazy, brokerEnabled)
 			podSharing := pod.Sharing
 			if podSharing == "" {
 				podSharing = "shared"
+			}
+			podIdleTimeout := pod.IdleTimeoutSec
+			if opts.IdleTimeoutSec > 0 {
+				podIdleTimeout = opts.IdleTimeoutSec
 			}
 			brokerCfg.Pods[podID] = protocol.BrokerPodSpec{
 				Pod:            podID,
@@ -324,7 +362,7 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 				Platform:       pod.Platform,
 				Sharing:        podSharing,
 				Lazy:           podLazy,
-				IdleTimeoutSec: pod.IdleTimeoutSec,
+				IdleTimeoutSec: podIdleTimeout,
 				Entrypoint:     entrypoint,
 				WorkingDir:     s.Workspace.MountPath,
 				CapAdd:         pod.CapAdd,
@@ -332,9 +370,27 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 				ShmSizeBytes:   shmBytes,
 				NetworkMode:    pod.NetworkMode,
 				ComposeNetwork: s.Project + "_default",
+				ExtraHosts:     pod.ExtraHosts,
 				Mounts:         bMounts,
 				Layers:         layerIDs,
 				Exports:        regExports,
+			}
+
+			if !staticSet[podID] && podLazy {
+				for _, exp := range regExports {
+					if !plannedToolsSeen[exp.Name] {
+						plannedToolsSeen[exp.Name] = true
+						plannedCatalog.Tools = append(plannedCatalog.Tools, exp)
+					}
+				}
+				plannedCatalog.Pods = append(plannedCatalog.Pods, protocol.RegistryEntry{
+					Pod:      podID,
+					Sharing:  podSharing,
+					Status:   "lazy",
+					Platform: podPlatform,
+					Socket:   filepath.Join(s.Toolbus.SocketDir, "broker.sock"),
+					Exports:  regExports,
+				})
 			}
 		}
 
@@ -387,7 +443,12 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			ExtraHosts:  pod.ExtraHosts,
 		}
 
-		plannedCatalog.Tools = append(plannedCatalog.Tools, regExports...)
+		for _, exp := range regExports {
+			if !plannedToolsSeen[exp.Name] {
+				plannedToolsSeen[exp.Name] = true
+				plannedCatalog.Tools = append(plannedCatalog.Tools, exp)
+			}
+		}
 		plannedCatalog.Pods = append(plannedCatalog.Pods, protocol.RegistryEntry{
 			Pod:      podID,
 			Platform: podPlatform,
@@ -428,6 +489,9 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		}
 	}
 
+	sort.Slice(plannedCatalog.Pods, func(i, j int) bool {
+		return plannedCatalog.Pods[i].Pod < plannedCatalog.Pods[j].Pod
+	})
 	sort.Slice(plannedCatalog.Tools, func(i, j int) bool {
 		return plannedCatalog.Tools[i].Name < plannedCatalog.Tools[j].Name
 	})
@@ -560,6 +624,19 @@ volumes:
 		s.Project,
 		s.Project,
 	)
+}
+
+func isPodLazy(pod spec.PodSpec, globalLazy, brokerEnabled bool) bool {
+	if !brokerEnabled {
+		return false
+	}
+	if pod.Lazy != nil {
+		return *pod.Lazy
+	}
+	if pod.Sharing == "exclusive" {
+		return true
+	}
+	return globalLazy
 }
 
 func allSortedPods(s *spec.Stack) []string {
