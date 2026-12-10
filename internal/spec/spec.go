@@ -1,12 +1,16 @@
 package spec
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -15,13 +19,14 @@ import (
 )
 
 type Stack struct {
-	Version   int                  `yaml:"version"`
-	Project   string               `yaml:"project,omitempty"`
-	Workspace WorkspaceSpec        `yaml:"workspace,omitempty"`
-	Toolbus   ToolbusSpec          `yaml:"toolbus,omitempty"`
-	Layers    map[string]LayerSpec `yaml:"layers,omitempty"`
-	Pods      map[string]PodSpec   `yaml:"pods"`
-	Harness   *HarnessSpec         `yaml:"harness,omitempty"`
+	Version            int                  `yaml:"version"`
+	Project            string               `yaml:"project,omitempty"`
+	Workspace          WorkspaceSpec        `yaml:"workspace,omitempty"`
+	Toolbus            ToolbusSpec          `yaml:"toolbus,omitempty"`
+	Layers             map[string]LayerSpec `yaml:"layers,omitempty"`
+	Pods               map[string]PodSpec   `yaml:"pods"`
+	Harness            *HarnessSpec         `yaml:"harness,omitempty"`
+	defaultPodPlatform string
 }
 
 type WorkspaceSpec struct {
@@ -119,6 +124,76 @@ func Load(path string) (*Stack, error) {
 	return &s, nil
 }
 
+var (
+	dockerPlatformMu    sync.Mutex
+	dockerPlatformCache = map[string]string{}
+	probeDockerPlatform = defaultProbeDockerPlatform
+)
+
+func defaultProbeDockerPlatform() string {
+	cacheKey := os.Getenv("DOCKER_HOST") + "\x00" + os.Getenv("DOCKER_CONTEXT")
+	dockerPlatformMu.Lock()
+	if cached, ok := dockerPlatformCache[cacheKey]; ok {
+		dockerPlatformMu.Unlock()
+		return cached
+	}
+	dockerPlatformMu.Unlock()
+
+	detected := ""
+	if _, err := exec.LookPath("docker"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.Architecture}}").Output()
+		if err == nil {
+			arch := strings.TrimSpace(string(out))
+			if arch != "" && !strings.ContainsAny(arch, " \t\r\n") {
+				detected = toolbus.NormalizePlatform("linux/" + arch)
+			}
+		}
+	}
+
+	dockerPlatformMu.Lock()
+	dockerPlatformCache[cacheKey] = detected
+	dockerPlatformMu.Unlock()
+	return detected
+}
+
+// DetectTargetPlatform resolves the default Linux container architecture in order:
+// 1. DOCKER_DEFAULT_PLATFORM env var (when set and not "auto")
+// 2. Active Docker daemon architecture (via `docker info`)
+// 3. Current host Go architecture ("linux/" + runtime.GOARCH)
+func DetectTargetPlatform() string {
+	if envPlatform := toolbus.NormalizePlatform(os.Getenv("DOCKER_DEFAULT_PLATFORM")); envPlatform != "" {
+		return envPlatform
+	}
+	if daemonPlatform := toolbus.NormalizePlatform(probeDockerPlatform()); daemonPlatform != "" {
+		return daemonPlatform
+	}
+	return toolbus.NormalizePlatform("linux/" + runtime.GOARCH)
+}
+
+// DefaultPodPlatform returns the effective Linux platform for pods that do not
+// pin an explicit platform.
+func (s *Stack) DefaultPodPlatform() string {
+	if s.defaultPodPlatform != "" {
+		return s.defaultPodPlatform
+	}
+	if p := toolbus.NormalizePlatform(s.Toolbus.HarnessArch); p != "" {
+		return p
+	}
+	return DetectTargetPlatform()
+}
+
+// EffectivePodPlatform returns the resolved Linux platform for podID.
+func (s *Stack) EffectivePodPlatform(podID string) string {
+	if pod, ok := s.Pods[podID]; ok {
+		if p := toolbus.NormalizePlatform(pod.Platform); p != "" {
+			return p
+		}
+	}
+	return s.DefaultPodPlatform()
+}
+
 func (s *Stack) ApplyDefaults() {
 	if s.Project == "" {
 		s.Project = "tooldock"
@@ -138,11 +213,27 @@ func (s *Stack) ApplyDefaults() {
 	if s.Toolbus.ToolbusRoot == "" {
 		s.Toolbus.ToolbusRoot = "/opt/tooldock"
 	}
-	if s.Toolbus.HarnessArch == "" {
+	if s.Harness != nil {
+		s.Harness.Platform = toolbus.NormalizePlatform(s.Harness.Platform)
+	}
+	for id, pod := range s.Pods {
+		normalized := toolbus.NormalizePlatform(pod.Platform)
+		if normalized != pod.Platform {
+			pod.Platform = normalized
+			s.Pods[id] = pod
+		}
+	}
+	explicitHarnessArch := toolbus.NormalizePlatform(s.Toolbus.HarnessArch)
+	if explicitHarnessArch != "" {
+		s.Toolbus.HarnessArch = explicitHarnessArch
+		s.defaultPodPlatform = explicitHarnessArch
+	} else {
+		detected := DetectTargetPlatform()
+		s.defaultPodPlatform = detected
 		if s.Harness != nil && s.Harness.Platform != "" {
 			s.Toolbus.HarnessArch = s.Harness.Platform
 		} else {
-			s.Toolbus.HarnessArch = "linux/" + runtime.GOARCH
+			s.Toolbus.HarnessArch = detected
 		}
 	}
 	if s.Toolbus.ConflictPolicy == "" {

@@ -224,10 +224,7 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 			envSteps = append(envSteps, pod.Env)
 		}
 
-		podPlatform := pod.Platform
-		if podPlatform == "" {
-			podPlatform = s.Toolbus.HarnessArch
-		}
+		podPlatform := s.EffectivePodPlatform(podID)
 
 		execTimeout := s.Toolbus.ExecTimeoutSec
 		if pod.ExecTimeoutSec > 0 {
@@ -415,9 +412,13 @@ func Render(s *spec.Stack, opts Options) (*Result, error) {
 		}
 
 		dependServices = append(dependServices, "tooldock-broker")
+		brokerEntrypoint := "/bin/tool-broker"
+		if slug := toolbus.ArchSlug(s.DefaultPodPlatform()); slug != "" {
+			brokerEntrypoint = filepath.Join("/arch", slug, "tool-broker")
+		}
 		cf.Services["tooldock-broker"] = composeService{
 			Image:      s.Toolbus.Image,
-			Entrypoint: []string{"/bin/tool-broker", "--config", "/etc/tooldock/broker.json"},
+			Entrypoint: []string{brokerEntrypoint, "--config", "/etc/tooldock/broker.json"},
 			Volumes: []any{
 				composeMount{Type: "bind", Source: "/var/run/docker.sock", Target: "/var/run/docker.sock"},
 				composeMount{Type: "volume", Source: busVolKey, Target: s.Toolbus.SocketDir},

@@ -137,7 +137,7 @@ echo "==> 11. Verify heterogeneous architecture pod (linux/amd64) & cross-arch m
 x86_arch="$(docker compose -f "$COMPOSE_FILE" exec -T harness x86-uname)"
 assert_eq "$x86_arch" "x86_64" "linux/amd64 pod transparently returns x86_64"
 x86_mesh="$(docker compose -f "$COMPOSE_FILE" exec -T harness x86-call-alpha)"
-assert_eq "$x86_mesh" "[alpha:A1:base-v1(shared-base)] FROM-X86" "Cross-arch mesh: amd64 pod transparently calls arm64 pod-alpha"
+assert_eq "$x86_mesh" "[alpha:A1:base-v1(shared-base)] FROM-X86" "Cross-pod mesh: linux/amd64 pod transparently calls native-arch pod-alpha"
 
 echo "==> 12. Verify cross-pod mesh & loop protection (TOOLBUS_CHAIN)"
 mesh_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness alpha-call-beta)"

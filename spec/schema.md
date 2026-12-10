@@ -14,7 +14,7 @@ toolbus:
   image: tooldock/toolbus:local  # ToolDock 总线镜像（含多架构 tool-agent / tool-shim / tool-broker）
   socket_dir: /run/toolbus       # 共享总线卷挂载点（Harness 侧只读 :ro）
   shim_dir: /opt/tool-shims/bin  # 共享 Shim 卷挂载点
-  harness_arch: linux/arm64      # 默认匹配宿主机架构，用于向 shim_dir 写入匹配 Harness 的 tool-shim
+  harness_arch: auto             # 可选，默认 auto（自动检测 DOCKER_DEFAULT_PLATFORM / Docker Daemon / 宿主机架构；也可显式指定 linux/amd64 或 linux/arm64）
   conflict_policy: error         # error（默认）| first
   max_hops: 8                    # 跨 Pod 互调最大跳数
   exec_timeout_sec: 0            # 可选，全局单次命令超时秒数（0 为不限；超时返回 124）
@@ -45,7 +45,7 @@ layers:
 pods:
   <pod-id>:
     image: <oci-image-ref>       # 必填
-    platform: linux/amd64        # 可选，支持异构架构仿真
+    platform: auto               # 可选，默认 auto（自动跟随当前宿主机/Daemon 架构）；仅在需要异构架构仿真时显式指定如 linux/amd64 或 linux/arm64
     sharing: shared              # 可选，shared（默认，多 Agent 共享）| exclusive（按 TOOLBUS_CLIENT_ID 独占实例）
     autostart: true              # 可选，false 表示启动时不预启，按需挂载
     lazy: false                  # 可选，默认关闭；true 表示覆盖全局开关启用透明冷启动
@@ -79,7 +79,7 @@ pods:
 # 可选：用于本地测试或直接附带启动一个黑盒 Harness 容器
 harness:
   image: alpine:3.21
-  platform: linux/arm64
+  platform: auto                 # 可选，默认 auto（自动跟随当前宿主机/Daemon 架构）
   command: ["sleep", "infinity"]
   env:
     SECRET_API_KEY: "should-not-leak-to-pods"

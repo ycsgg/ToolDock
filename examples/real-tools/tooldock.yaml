@@ -94,7 +94,7 @@ pods:
         bin: /usr/bin/python3
         summary: "Python 3 with pwntools"
 
-  # 3. Native ARM64 RE pod: radare2 + shared rt-jdk21 + pkg-jadx (no Java baked into pod image)
+  # 3. Native-arch RE pod: radare2 + shared rt-jdk21 + pkg-jadx (no Java baked into pod image)
   re:
     image: tooldock/real-pod-re:local
     requires: [pkg-jadx]

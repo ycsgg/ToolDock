@@ -389,8 +389,8 @@ args = ["--socket", "/run/toolbus", "--catalog", "/opt/tool-shims/catalog.json"]
 2. **Never shadow system shell binaries** (`sh`, `bash`, `env`, `true`, `false`, `toolrun`, `tool-shim` are reserved). For multiple interpreters (e.g., multiple Python envs), export distinct names like `crypto-python`, `pwn-python`, or use `toolrun <pod> python3`.
 3. **Absolute workspace path MUST match**: If the Harness writes `/workspace/sub/a.bin` and runs `gdb a.bin` from `/workspace/sub`, the Pod must have the exact same `/workspace` mount point.
 4. **Architecture alignment**:
-   - `toolbus.harness_arch` defaults to the host/Harness architecture and selects which `tool-shim` binary is placed in `/opt/tool-shims/bin`.
-   - Each Pod's `platform` selects the matching `tool-agent` binary automatically from `/opt/tooldock/arch/<platform>/tool-agent`.
+   - `toolbus.harness_arch`, `harness.platform`, and `pods.<id>.platform` default to `auto` (omitted): ToolDock automatically resolves the target architecture from `DOCKER_DEFAULT_PLATFORM`, the active Docker daemon architecture, or the host architecture (and matches `harness.platform` when explicitly set).
+   - `toolbus.harness_arch` selects which `tool-shim` binary is placed in `/opt/tool-shims/bin`, and each Pod's effective platform selects the matching `tool-agent` binary automatically from `/opt/tooldock/arch/<platform>/tool-agent`.
    - If a `layer` contains native compiled `.so`/binaries (e.g. Python C extensions), its build architecture must match the Pod that mounts it.
 5. **Secrets stay in the Harness**: `tool-shim` only forwards safe allowlisted env vars (`TERM`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `HTTP(S)_PROXY`, `NO_PROXY`, `TOOLBUS_*`, plus `toolbus.forward_env`). API keys like `OPENAI_API_KEY` or `CODEX_API_KEY` are never leaked into Tool Pods.
 6. **Cross-Pod Mesh & Loop Safety**: Pods can call tools in other Pods transparently (even across `arm64` ↔ `amd64`). `TOOLBUS_CHAIN` tracks the call chain and aborts cycles or depth `> max_hops` with exit code `125`.

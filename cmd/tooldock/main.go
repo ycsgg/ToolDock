@@ -126,10 +126,7 @@ func cmdGraph(args []string) error {
 			return err
 		}
 		effectiveExports := s.EffectivePodExports(id, resolvedLayers)
-		arch := pod.Platform
-		if arch == "" {
-			arch = s.Toolbus.HarnessArch
-		}
+		arch := s.EffectivePodPlatform(id)
 		sharing := pod.Sharing
 		if sharing == "" {
 			sharing = "shared"

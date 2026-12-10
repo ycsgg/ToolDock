@@ -93,7 +93,7 @@ sqlmap_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness sqlmap --version
 printf '  output: %s\n' "$sqlmap_out"
 assert_contains "$sqlmap_out" "." "sqlmap ran inside bare debian sharing the same rt-python312 layer"
 
-echo "==> 6. [Archetype 2] linux/amd64 + SYS_PTRACE: compile x86_64 ELF, debug in gdb, exploit-run in pwntools"
+echo "==> 6. [Archetype 2] Native-arch + SYS_PTRACE: compile ELF, debug in gdb, exploit-run in pwntools"
 pwn_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -c '
 cat > /workspace/vuln.c << "EOF"
 #include <stdio.h>
@@ -122,7 +122,7 @@ printf '  output:\n%s\n' "$pwn_out"
 assert_contains "$pwn_out" '$1 = 11' "gdb hit breakpoint & inspected argument under SYS_PTRACE in pod-pwn"
 assert_contains "$pwn_out" "SYM_OK=True PROC=PWN_OK=40" "pwntools parsed & executed compiled ELF from blackbox Harness"
 
-echo "==> 7. [Archetype 3] Native ARM64 RE: radare2 on x86_64 ELF + jadx decompiling Java class via shared rt-jdk21"
+echo "==> 7. [Archetype 3] Native-arch RE: radare2 on compiled ELF + jadx decompiling Java class via shared rt-jdk21"
 re_out="$(docker compose -f "$COMPOSE_FILE" exec -T harness sh -c '
 r2_res="$(r2 -q -c "aaa; afl~secret_calc" /workspace/vuln 2>/dev/null)"
 printf "R2=%s\n" "$r2_res"

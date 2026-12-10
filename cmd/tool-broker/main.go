@@ -347,9 +347,13 @@ func (b *broker) register() error {
 		if !p.Lazy {
 			continue
 		}
+		podPlatform := p.Platform
+		if podPlatform == "" {
+			podPlatform = runtime.GOOS + "/" + runtime.GOARCH
+		}
 		lazyPods = append(lazyPods, protocol.LazyPodEntry{
 			Pod:      p.Pod,
-			Platform: p.Platform,
+			Platform: podPlatform,
 			Sharing:  p.Sharing,
 			Exports:  p.Exports,
 		})
@@ -543,11 +547,15 @@ func (b *broker) cmdAvailable(args []string, clientID string, stdout, stderr io.
 		} else if spec.Lazy {
 			status = "lazy"
 		}
+		podPlatform := spec.Platform
+		if podPlatform == "" {
+			podPlatform = runtime.GOOS + "/" + runtime.GOARCH
+		}
 		infos = append(infos, availablePodInfo{
 			Pod:      id,
 			Status:   status,
 			Sharing:  sharing,
-			Platform: spec.Platform,
+			Platform: podPlatform,
 			Layers:   spec.Layers,
 			Exports:  spec.Exports,
 		})

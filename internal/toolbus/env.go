@@ -186,11 +186,60 @@ func WithFileLock(lockPath string, fn func() error) error {
 
 // ArchSlug normalizes platform strings like "linux/amd64" -> "linux-amd64".
 func ArchSlug(platform string) string {
-	p := strings.TrimSpace(platform)
+	p := NormalizePlatform(platform)
 	if p == "" {
 		return ""
 	}
 	return strings.ReplaceAll(p, "/", "-")
+}
+
+// NormalizePlatform canonicalizes platform strings such as "linux/x86_64",
+// "linux/aarch64", "linux/arm64/v8", "amd64", or "arm64" into standard OCI
+// "os/arch" form (e.g. "linux/amd64", "linux/arm64"). Empty strings and "auto"
+// return "" to signal automatic host/daemon architecture selection.
+func NormalizePlatform(raw string) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" || p == "auto" {
+		return ""
+	}
+	parts := strings.Split(p, "/")
+	var osName, arch string
+	switch len(parts) {
+	case 1:
+		osName = "linux"
+		arch = parts[0]
+	case 2:
+		osName = parts[0]
+		arch = parts[1]
+	default:
+		osName = parts[0]
+		arch = parts[1]
+		if canonical := canonicalArch(arch); canonical != "" {
+			if canonical == "arm64" || canonical == "amd64" {
+				return osName + "/" + canonical
+			}
+			parts[1] = canonical
+		}
+		return strings.Join(parts, "/")
+	}
+	if osName == "" {
+		osName = "linux"
+	}
+	if canonical := canonicalArch(arch); canonical != "" {
+		arch = canonical
+	}
+	return osName + "/" + arch
+}
+
+func canonicalArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "amd64", "x86_64", "x64":
+		return "amd64"
+	case "arm64", "aarch64":
+		return "arm64"
+	default:
+		return arch
+	}
 }
 
 // SanitizeClientID produces a safe lowercase identifier for container names, sockets, and temp dirs.

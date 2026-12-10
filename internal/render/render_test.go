@@ -413,3 +413,80 @@ func TestBackwardsCompatibilityWithExamples(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderAutoSelectArchitectureAndCrossArchHarness(t *testing.T) {
+	t.Setenv("DOCKER_DEFAULT_PLATFORM", "linux/amd64")
+
+	s := &spec.Stack{
+		Version: 1,
+		Project: "arch-auto",
+		Toolbus: spec.ToolbusSpec{
+			HarnessArch: "auto",
+		},
+		Pods: map[string]spec.PodSpec{
+			"native": {
+				Image:    "alpine:3.21",
+				Platform: "auto",
+			},
+			"arm": {
+				Image:    "alpine:3.21",
+				Platform: "linux/arm64",
+			},
+		},
+		Harness: &spec.HarnessSpec{
+			Image:    "alpine:3.21",
+			Platform: "linux/arm64",
+		},
+	}
+	s.ApplyDefaults()
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+
+	outDir := t.TempDir()
+	res, err := Render(s, Options{
+		SpecDir:    outDir,
+		OutDir:     outDir,
+		WithBroker: true,
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	rawCompose, err := os.ReadFile(res.ComposePath)
+	if err != nil {
+		t.Fatalf("read compose: %v", err)
+	}
+	var cf composeFile
+	if err := yaml.Unmarshal(rawCompose, &cf); err != nil {
+		t.Fatalf("unmarshal compose: %v", err)
+	}
+
+	// Native pod omits platform (runs on daemon linux/amd64) and gets linux-amd64 tool-agent.
+	nativeSvc := cf.Services["pod-native"]
+	if nativeSvc.Platform != "" {
+		t.Fatalf("pod-native compose platform = %q, want empty", nativeSvc.Platform)
+	}
+	if len(nativeSvc.Entrypoint) == 0 || nativeSvc.Entrypoint[0] != "/opt/tooldock/arch/linux-amd64/tool-agent" {
+		t.Fatalf("pod-native entrypoint = %v, want linux-amd64 tool-agent", nativeSvc.Entrypoint)
+	}
+
+	// Pinned arm pod keeps platform: linux/arm64 and gets linux-arm64 tool-agent.
+	armSvc := cf.Services["pod-arm"]
+	if armSvc.Platform != "linux/arm64" {
+		t.Fatalf("pod-arm compose platform = %q, want linux/arm64", armSvc.Platform)
+	}
+	if len(armSvc.Entrypoint) == 0 || armSvc.Entrypoint[0] != "/opt/tooldock/arch/linux-arm64/tool-agent" {
+		t.Fatalf("pod-arm entrypoint = %v, want linux-arm64 tool-agent", armSvc.Entrypoint)
+	}
+
+	// Broker entrypoint matches default pod/daemon arch (linux-amd64), while harness shims match harness (linux/arm64).
+	brokerSvc := cf.Services["tooldock-broker"]
+	if len(brokerSvc.Entrypoint) == 0 || brokerSvc.Entrypoint[0] != "/arch/linux-amd64/tool-broker" {
+		t.Fatalf("tooldock-broker entrypoint = %v, want /arch/linux-amd64/tool-broker", brokerSvc.Entrypoint)
+	}
+	nativeCfg := readPodConfig(t, outDir, "native")
+	if nativeCfg.Platform != "linux/amd64" || nativeCfg.HarnessArch != "linux/arm64" {
+		t.Fatalf("native pod config platform=%q harness_arch=%q, want linux/amd64 and linux/arm64", nativeCfg.Platform, nativeCfg.HarnessArch)
+	}
+}

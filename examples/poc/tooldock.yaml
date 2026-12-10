@@ -105,7 +105,7 @@ pods:
       - name: x86-call-alpha
         bin: /bin/sh
         prepend_args: ["-c", "printf 'from-x86\\n' | alpha-transform"]
-        summary: "Cross-arch mesh call from linux/amd64 pod to arm64 pod-alpha"
+        summary: "Cross-pod mesh call from linux/amd64 pod to native-arch pod-alpha"
 
   daemon:
     image: alpine:3.21

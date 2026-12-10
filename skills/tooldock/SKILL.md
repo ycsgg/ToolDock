@@ -54,9 +54,10 @@ Your container runs with ToolDock attached. External tools live in isolated Tool
 
 Whenever you build or modify a ToolDock Pod, OCI Layer, or `tooldock.yaml` export, **NEVER treat `which`, `--help`, `--version`, or bare `import` as proof that a tool works** ("假可用"):
 
+- **Auto-Select Architecture by Default**: Do not hardcode `linux/arm64` or `linux/amd64` in `toolbus.harness_arch`, `harness.platform`, or `pods.<id>.platform`. Leave them omitted (or set to `auto`) so ToolDock automatically matches the active host / Docker daemon architecture (`DOCKER_DEFAULT_PLATFORM` → Docker daemon arch → host arch). Only pin `platform:` on a specific Pod when heterogeneous emulation is genuinely required.
 - **Mandatory Real-Workload Verification**: Spin up a live ToolDock session (`tooldock up` with all target pods and shared layers mounted together) and execute **every exported CLI command and library on genuine real inputs** through the ToolBus shims (not directly inside a standalone container without mounted layers).
 - **Required Checkpoints**:
   1. **Cross-Layer Env Isolation**: Verify binaries inside host pods (e.g. `gdb`, `vim`) still execute real tasks when runtime layers (`PYTHONHOME`, `LD_LIBRARY_PATH`, `JAVA_HOME`) are mounted into the same pod.
-  2. **Multi-Arch / Native Binaries**: On `linux/arm64` hosts, verify tools actually process target architectures (e.g. `ghidra` native `decompile` binary produces C pseudocode, `objdump` / `pwn asm` handle `x86_64` and `aarch64`, not just native host arch).
+  2. **Multi-Arch / Native Binaries**: On any host architecture (`linux/amd64` or `linux/arm64`), verify tools actually process target architectures (e.g. `ghidra` native `decompile` binary produces C pseudocode, `objdump` / `pwn asm` handle both `x86_64` and `aarch64`, not just the native host arch).
   3. **Container Privilege & Capability Execution**: Test actual `SYS_PTRACE` (`gdb` breakpoint + `run`), `NET_RAW` (`nmap -sS`), headless browser JS rendering (`browser-dump`), and root-mode CLI flags (e.g. `binwalk -e` extraction without failing on root check).
   4. **Workspace File Handoff**: Confirm multi-pod pipelines pass files cleanly through `/workspace` (not `/tmp`) and produce verifiable output artifacts.

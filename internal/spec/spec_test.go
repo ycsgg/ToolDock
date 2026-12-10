@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -532,4 +533,116 @@ func TestActivePodExportConflictValidation(t *testing.T) {
 	if err := s.ValidateExportConflicts([]string{"pwn", "py-tools"}, nil); err != nil {
 		t.Fatalf("expected conflict_policy:first to allow overlapping exports, got: %v", err)
 	}
+}
+
+func TestPlatformNormalizationAndAutoDetection(t *testing.T) {
+	cases := map[string]string{
+		"":               "",
+		"auto":           "",
+		"AUTO":           "",
+		"arm64":          "linux/arm64",
+		"aarch64":        "linux/arm64",
+		"linux/arm64/v8": "linux/arm64",
+		"linux/aarch64":  "linux/arm64",
+		"amd64":          "linux/amd64",
+		"x86_64":         "linux/amd64",
+		"linux/x86_64":   "linux/amd64",
+		"linux/amd64":    "linux/amd64",
+	}
+	for in, want := range cases {
+		if got := toolbus.NormalizePlatform(in); got != want {
+			t.Fatalf("NormalizePlatform(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := toolbus.ArchSlug("linux/arm64/v8"); got != "linux-arm64" {
+		t.Fatalf("ArchSlug(linux/arm64/v8) = %q, want linux-arm64", got)
+	}
+	if got := toolbus.ArchSlug("linux/x86_64"); got != "linux-amd64" {
+		t.Fatalf("ArchSlug(linux/x86_64) = %q, want linux-amd64", got)
+	}
+
+	origProbe := probeDockerPlatform
+	t.Cleanup(func() { probeDockerPlatform = origProbe })
+
+	t.Run("docker daemon probe selects amd64 when env unset", func(t *testing.T) {
+		t.Setenv("DOCKER_DEFAULT_PLATFORM", "")
+		probeDockerPlatform = func() string { return "linux/amd64" }
+		s := &Stack{
+			Version: 1,
+			Toolbus: ToolbusSpec{HarnessArch: "auto"},
+			Pods: map[string]PodSpec{
+				"native": {Image: "alpine:3.21", Platform: "auto"},
+				"pinned": {Image: "alpine:3.21", Platform: "linux/arm64/v8"},
+			},
+			Harness: &HarnessSpec{Image: "alpine:3.21", Platform: "auto"},
+		}
+		s.ApplyDefaults()
+		if s.Toolbus.HarnessArch != "linux/amd64" {
+			t.Fatalf("HarnessArch = %q, want linux/amd64", s.Toolbus.HarnessArch)
+		}
+		if s.Harness.Platform != "" {
+			t.Fatalf("Harness.Platform = %q, want empty after auto", s.Harness.Platform)
+		}
+		if s.Pods["native"].Platform != "" {
+			t.Fatalf("native pod Platform = %q, want empty after auto", s.Pods["native"].Platform)
+		}
+		if got := s.EffectivePodPlatform("native"); got != "linux/amd64" {
+			t.Fatalf("EffectivePodPlatform(native) = %q, want linux/amd64", got)
+		}
+		if got := s.EffectivePodPlatform("pinned"); got != "linux/arm64" {
+			t.Fatalf("EffectivePodPlatform(pinned) = %q, want linux/arm64", got)
+		}
+	})
+
+	t.Run("DOCKER_DEFAULT_PLATFORM overrides daemon probe", func(t *testing.T) {
+		t.Setenv("DOCKER_DEFAULT_PLATFORM", "linux/x86_64")
+		probeDockerPlatform = func() string { return "linux/arm64" }
+		if got := DetectTargetPlatform(); got != "linux/amd64" {
+			t.Fatalf("DetectTargetPlatform() = %q, want linux/amd64", got)
+		}
+	})
+
+	t.Run("fallback to runtime.GOARCH when daemon probe unavailable", func(t *testing.T) {
+		t.Setenv("DOCKER_DEFAULT_PLATFORM", "")
+		probeDockerPlatform = func() string { return "" }
+		want := toolbus.NormalizePlatform("linux/" + runtime.GOARCH)
+		if got := DetectTargetPlatform(); got != want {
+			t.Fatalf("DetectTargetPlatform() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("cross-arch harness keeps unpinned pods on native daemon arch", func(t *testing.T) {
+		t.Setenv("DOCKER_DEFAULT_PLATFORM", "")
+		probeDockerPlatform = func() string { return "linux/arm64" }
+		s := &Stack{
+			Version: 1,
+			Pods: map[string]PodSpec{
+				"native": {Image: "alpine:3.21"},
+			},
+			Harness: &HarnessSpec{Image: "alpine:3.21", Platform: "linux/amd64"},
+		}
+		s.ApplyDefaults()
+		if s.Toolbus.HarnessArch != "linux/amd64" {
+			t.Fatalf("HarnessArch = %q, want linux/amd64", s.Toolbus.HarnessArch)
+		}
+		if got := s.EffectivePodPlatform("native"); got != "linux/arm64" {
+			t.Fatalf("EffectivePodPlatform(native) = %q, want linux/arm64", got)
+		}
+	})
+
+	t.Run("explicit toolbus.harness_arch guides default pod arch for cross-render", func(t *testing.T) {
+		t.Setenv("DOCKER_DEFAULT_PLATFORM", "")
+		probeDockerPlatform = func() string { return "linux/arm64" }
+		s := &Stack{
+			Version: 1,
+			Toolbus: ToolbusSpec{HarnessArch: "linux/amd64"},
+			Pods: map[string]PodSpec{
+				"worker": {Image: "alpine:3.21"},
+			},
+		}
+		s.ApplyDefaults()
+		if got := s.EffectivePodPlatform("worker"); got != "linux/amd64" {
+			t.Fatalf("EffectivePodPlatform(worker) = %q, want linux/amd64", got)
+		}
+	})
 }
