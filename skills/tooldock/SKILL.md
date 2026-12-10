@@ -49,3 +49,14 @@ Your container runs with ToolDock attached. External tools live in isolated Tool
 - **Keep shared files inside your working directory** (e.g., `/workspace` or `/workspaces/<your-agent-id>`, not `/tmp`): ToolDock aligns your workspace path 1:1 with tool pods, and isolates your `TMPDIR` automatically in shared pods.
 - **Do not modify `TOOLBUS_CLIENT_ID`**: In multi-agent pools, this env var routes you to your private `exclusive` pods, per-client `TMPDIR`, and shared lease accounting.
 - **Whitelist enforced**: You can only mount pods listed by `tooldock-available`.
+
+## Authoring & Verifying New Tool Pods / Layers (Anti-False-Positive Rule)
+
+Whenever you build or modify a ToolDock Pod, OCI Layer, or `tooldock.yaml` export, **NEVER treat `which`, `--help`, `--version`, or bare `import` as proof that a tool works** ("假可用"):
+
+- **Mandatory Real-Workload Verification**: Spin up a live ToolDock session (`tooldock up` with all target pods and shared layers mounted together) and execute **every exported CLI command and library on genuine real inputs** through the ToolBus shims (not directly inside a standalone container without mounted layers).
+- **Required Checkpoints**:
+  1. **Cross-Layer Env Isolation**: Verify binaries inside host pods (e.g. `gdb`, `vim`) still execute real tasks when runtime layers (`PYTHONHOME`, `LD_LIBRARY_PATH`, `JAVA_HOME`) are mounted into the same pod.
+  2. **Multi-Arch / Native Binaries**: On `linux/arm64` hosts, verify tools actually process target architectures (e.g. `ghidra` native `decompile` binary produces C pseudocode, `objdump` / `pwn asm` handle `x86_64` and `aarch64`, not just native host arch).
+  3. **Container Privilege & Capability Execution**: Test actual `SYS_PTRACE` (`gdb` breakpoint + `run`), `NET_RAW` (`nmap -sS`), headless browser JS rendering (`browser-dump`), and root-mode CLI flags (e.g. `binwalk -e` extraction without failing on root check).
+  4. **Workspace File Handoff**: Confirm multi-pod pipelines pass files cleanly through `/workspace` (not `/tmp`) and produce verifiable output artifacts.
