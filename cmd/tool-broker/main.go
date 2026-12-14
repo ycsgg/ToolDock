@@ -753,58 +753,7 @@ func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireL
 		b.purgePodFiles(instancePodID)
 	}
 
-	mounts := make([]dockerapi.Mount, 0, len(spec.Mounts))
-	for _, m := range spec.Mounts {
-		mounts = append(mounts, dockerapi.Mount{
-			Type:     m.Type,
-			Source:   m.Source,
-			Target:   m.Target,
-			ReadOnly: m.ReadOnly,
-		})
-	}
-
-	labels := make(map[string]string, len(spec.Labels)+5)
-	for k, v := range spec.Labels {
-		labels[k] = v
-	}
-	labels["tooldock.managed"] = "true"
-	labels["tooldock.project"] = b.cfg.Project
-	labels["tooldock.pod"] = instancePodID
-	labels["tooldock.base_pod"] = spec.Pod
-	if isExclusive {
-		labels["tooldock.client"] = clientID
-	}
-
-	var envList []string
-	if len(spec.Env) > 0 {
-		envList = toolbus.MapToEnviron(spec.Env)
-	}
-
-	createReq := dockerapi.CreateContainerRequest{
-		Image:      spec.Image,
-		Env:        envList,
-		Entrypoint: entrypoint,
-		WorkingDir: spec.WorkingDir,
-		Labels:     labels,
-		HostConfig: dockerapi.HostConfig{
-			Init:        true,
-			CapAdd:      spec.CapAdd,
-			SecurityOpt: spec.SecurityOpt,
-			ShmSize:     spec.ShmSizeBytes,
-			NetworkMode: spec.NetworkMode,
-			ExtraHosts:  spec.ExtraHosts,
-			Mounts:      mounts,
-		},
-	}
-
-	if spec.NetworkMode == "" && spec.ComposeNetwork != "" {
-		createReq.HostConfig.NetworkMode = spec.ComposeNetwork
-		createReq.NetworkingConfig = &dockerapi.NetworkingConfig{
-			EndpointsConfig: map[string]dockerapi.EndpointSettings{
-				spec.ComposeNetwork: {Aliases: []string{serviceAlias}},
-			},
-		}
-	}
+	createReq, networkMode := b.buildCreateContainerRequest(spec, instancePodID, serviceAlias, clientID, isExclusive, entrypoint)
 
 	log.Printf("tool-broker: mounting pod %q (instance=%s, image=%s, container=%s, client=%s)",
 		spec.Pod, instancePodID, spec.Image, containerName, clientID)
@@ -812,10 +761,10 @@ func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireL
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
-	if spec.NetworkMode == "" && len(spec.ExtraNetworks) > 0 {
+	if networkMode == "" && len(spec.ExtraNetworks) > 0 {
 		seenNets := map[string]bool{}
-		if spec.ComposeNetwork != "" {
-			seenNets[spec.ComposeNetwork] = true
+		if composeNet := strings.TrimSpace(spec.ComposeNetwork); composeNet != "" {
+			seenNets[composeNet] = true
 		}
 		for _, netName := range spec.ExtraNetworks {
 			netName = strings.TrimSpace(netName)
@@ -850,6 +799,82 @@ func (b *broker) mountPod(spec protocol.BrokerPodSpec, clientID string, acquireL
 	}
 	fmt.Fprintf(stdout, "mounted: %s (%s)\n", spec.Pod, exportNamesSummary(spec.Exports))
 	return nil
+}
+
+func isContainerNetworkMode(networkMode string) bool {
+	return strings.HasPrefix(networkMode, "container:")
+}
+
+func (b *broker) buildCreateContainerRequest(
+	spec protocol.BrokerPodSpec,
+	instancePodID string,
+	serviceAlias string,
+	clientID string,
+	isExclusive bool,
+	entrypoint []string,
+) (dockerapi.CreateContainerRequest, string) {
+	mounts := make([]dockerapi.Mount, 0, len(spec.Mounts))
+	for _, m := range spec.Mounts {
+		mounts = append(mounts, dockerapi.Mount{
+			Type:     m.Type,
+			Source:   m.Source,
+			Target:   m.Target,
+			ReadOnly: m.ReadOnly,
+		})
+	}
+
+	labels := make(map[string]string, len(spec.Labels)+5)
+	for k, v := range spec.Labels {
+		labels[k] = v
+	}
+	labels["tooldock.managed"] = "true"
+	labels["tooldock.project"] = b.cfg.Project
+	labels["tooldock.pod"] = instancePodID
+	labels["tooldock.base_pod"] = spec.Pod
+	if isExclusive {
+		labels["tooldock.client"] = clientID
+	}
+
+	var envList []string
+	if len(spec.Env) > 0 {
+		envList = toolbus.MapToEnviron(spec.Env)
+	}
+
+	networkMode := strings.TrimSpace(spec.NetworkMode)
+	extraHosts := spec.ExtraHosts
+	if isContainerNetworkMode(networkMode) {
+		// Docker Engine rejects ExtraHosts when joining another container's network namespace.
+		extraHosts = nil
+	}
+
+	createReq := dockerapi.CreateContainerRequest{
+		Image:      spec.Image,
+		Env:        envList,
+		Entrypoint: entrypoint,
+		WorkingDir: spec.WorkingDir,
+		Labels:     labels,
+		HostConfig: dockerapi.HostConfig{
+			Init:        true,
+			CapAdd:      spec.CapAdd,
+			SecurityOpt: spec.SecurityOpt,
+			ShmSize:     spec.ShmSizeBytes,
+			NetworkMode: networkMode,
+			ExtraHosts:  extraHosts,
+			Mounts:      mounts,
+		},
+	}
+
+	composeNet := strings.TrimSpace(spec.ComposeNetwork)
+	if networkMode == "" && composeNet != "" {
+		createReq.HostConfig.NetworkMode = composeNet
+		createReq.NetworkingConfig = &dockerapi.NetworkingConfig{
+			EndpointsConfig: map[string]dockerapi.EndpointSettings{
+				composeNet: {Aliases: []string{serviceAlias}},
+			},
+		}
+	}
+
+	return createReq, networkMode
 }
 
 func (b *broker) waitForPodRegistered(ctx context.Context, podID, containerID string) error {
