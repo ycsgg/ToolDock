@@ -677,3 +677,105 @@ func TestRenderBrokerScopeSelectedAndLazySplit(t *testing.T) {
 		}
 	})
 }
+
+func TestRealToolsWorkbenchDynamicComposition(t *testing.T) {
+	specPath := filepath.Join("..", "..", "examples", "real-tools", "tooldock.yaml")
+	if _, err := os.Stat(specPath); os.IsNotExist(err) {
+		t.Skipf("real-tools example not present: %s", specPath)
+	}
+	loadSpec := func(t *testing.T, outDir string) *spec.Stack {
+		t.Helper()
+		s, err := spec.Load(specPath)
+		if err != nil {
+			t.Fatalf("spec.Load(%s) failed: %v", specPath, err)
+		}
+		s.Workspace.HostPath = filepath.Join(outDir, "ws")
+		return s
+	}
+
+	t.Run("DefaultEagerAndLazySplit", func(t *testing.T) {
+		outDir := t.TempDir()
+		res, err := Render(loadSpec(t, outDir), Options{
+			SpecDir:   filepath.Dir(specPath),
+			OutDir:    outDir,
+			NoHarness: true,
+		})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		if got := strings.Join(res.RenderedPods, ","); got != "misc,net,pwn,re,web" {
+			t.Fatalf("expected eager pods [misc,net,pwn,re,web], got [%s]", got)
+		}
+		if res.BrokerPath == "" {
+			t.Fatalf("expected broker.json to be generated for lazy heavy pods")
+		}
+		raw, err := os.ReadFile(res.BrokerPath)
+		if err != nil {
+			t.Fatalf("read broker.json: %v", err)
+		}
+		var bcfg protocol.BrokerConfig
+		if err := json.Unmarshal(raw, &bcfg); err != nil {
+			t.Fatalf("unmarshal broker.json: %v", err)
+		}
+		for _, lazyID := range []string{"blockchain", "browser", "cc", "qemu", "sage"} {
+			p, ok := bcfg.Pods[lazyID]
+			if !ok || !p.Lazy {
+				t.Fatalf("expected pod %q to be lazy in broker config, got %+v", lazyID, p)
+			}
+		}
+	})
+
+	t.Run("BareDebianFallbackForPythonLayers", func(t *testing.T) {
+		outDir := t.TempDir()
+		res, err := Render(loadSpec(t, outDir), Options{
+			SpecDir:             filepath.Dir(specPath),
+			OutDir:              outDir,
+			PodFilter:           []string{"none"},
+			Layers:              []string{"pkg-crypto-py", "pkg-web-py"},
+			BrokerScopeSelected: true,
+			NoHarness:           true,
+		})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		if got := strings.Join(res.RenderedPods, ","); got != "py-tools" {
+			t.Fatalf("expected fallback [py-tools], got [%s]", got)
+		}
+	})
+
+	t.Run("DiamondMergePythonIntoPwnAndRustIntoCC", func(t *testing.T) {
+		outDir := t.TempDir()
+		res, err := Render(loadSpec(t, outDir), Options{
+			SpecDir:             filepath.Dir(specPath),
+			OutDir:              outDir,
+			PodFilter:           []string{"pwn", "re"},
+			Layers:              []string{"pkg-crypto-py", "pkg-web-py", "pkg-misc-py", "rt-rust"},
+			BrokerScopeSelected: true,
+			NoHarness:           true,
+		})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		if got := strings.Join(res.RenderedPods, ","); got != "pwn,re" {
+			t.Fatalf("expected eager [pwn,re], got [%s]", got)
+		}
+		raw, err := os.ReadFile(res.BrokerPath)
+		if err != nil {
+			t.Fatalf("read broker.json: %v", err)
+		}
+		var bcfg protocol.BrokerConfig
+		if err := json.Unmarshal(raw, &bcfg); err != nil {
+			t.Fatalf("unmarshal broker.json: %v", err)
+		}
+		ccPod, ok := bcfg.Pods["cc"]
+		if !ok || !ccPod.Lazy {
+			t.Fatalf("expected lazy cc pod auto-activated for rt-rust, got %+v", bcfg.Pods)
+		}
+		if got := strings.Join(ccPod.Layers, ","); got != "rt-rust" {
+			t.Fatalf("expected rt-rust mounted on cc, got [%s]", got)
+		}
+		if _, hasFallback := bcfg.Pods["py-tools"]; hasFallback {
+			t.Fatalf("expected py-tools NOT activated when pwn accepts rt-python312")
+		}
+	})
+}

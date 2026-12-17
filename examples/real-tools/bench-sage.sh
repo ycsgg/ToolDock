@@ -54,7 +54,7 @@ for i in $(seq 1 30); do
   sleep 0.2
 done
 
-echo "==> 2. Benchmark self-service mount & SageMath execution latency"
+echo "==> 2. Benchmark self-service mount & SageMath 10.10 execution latency"
 
 # 1. Cold mount of pod-sage (create + start + tool-agent registration)
 measure_ms "tooldock-mount sage (1st cold mount)" \
@@ -100,9 +100,9 @@ measure_ms "tooldock-unmount sage" \
 measure_ms "tooldock-mount sage (2nd remount)" \
   docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'tooldock-mount sage'
 
-# 7. Compare against lightweight pod-crypto mount for reference
-measure_ms "tooldock-mount crypto (lightweight bare debian + 2 DAG layers)" \
-  docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'tooldock-mount crypto'
+# 7. Compare against lightweight pods for reference
+measure_ms "tooldock-mount web (lightweight unprivileged pod)" \
+  docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'tooldock-mount web'
 
 measure_ms "tooldock-mount browser (Chromium CDP daemon + ready_cmd)" \
   docker compose -f "$COMPOSE_FILE" exec -T harness sh -lc 'tooldock-mount browser'

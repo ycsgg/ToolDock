@@ -69,7 +69,7 @@ int main(void) {
     return 1;
 }
 EOF
-pwn-gcc -O1 -s /workspace/.ch_src/vault.c -o /workspace/challenge/vault
+gcc -O1 -s /workspace/.ch_src/vault.c -o /workspace/challenge/vault
 
 cat > /workspace/.ch_src/Token.java << "EOF"
 public class Token {

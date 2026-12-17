@@ -417,13 +417,13 @@ ToolDock/
   spec/schema.md           # Full tooldock.yaml schema reference
   examples/
     poc/                   # Fast zero-tool 16-check verification suite (make poc)
-    real-tools/            # Real-world 10-tool stack + Codex blackbox harness test
+    real-tools/            # Production 10-layer / 11-pod workbench (Pwn, RE/Ghidra/JADX, Crypto/Sage, Web/Net, Forensics, Chromium, QEMU, Blockchain/ZK, C/C++/Rust) + Codex harness
 ```
 
 Quick verification commands:
 ```bash
 make build                          # Build toolbus image + ./bin/tooldock
 make poc                            # Run 16-check fast PoC (including interactive TTY)
-./examples/real-tools/build.sh      # Build real-tool example layers, pods, and Codex harness
-./examples/real-tools/verify.sh     # Run real-tools + interactive gdb + blackbox Codex test
+./examples/real-tools/build.sh      # Build all 10 layers, 10 pods & Codex harness (or `build.sh core`)
+./examples/real-tools/verify.sh     # Run end-to-end verification (set RUN_CODEX=1 for live Codex test)
 ```

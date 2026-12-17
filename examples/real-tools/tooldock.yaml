@@ -11,8 +11,29 @@ toolbus:
   shim_dir: /opt/tool-shims/bin
   conflict_policy: error
   max_hops: 8
+  broker:
+    enabled: true
+    lazy: true
+    idle_timeout_sec: 180
+    mount_timeout_sec: 45
+    cleanup_on_exit: true
 
-# Reusable read-only OCI image layers (DAG)
+# Reusable read-only OCI image layers (3-Runtime Diamond Dependency DAG).
+# Each layer owns its own CLI `exports:` — pods mounting a layer automatically inherit them.
+#
+#                    rt-python312 (shared Python 3.12 runtime -> exports python3)
+#           /          |             |            |                  \
+#   pkg-crypto-py  pkg-web-py   pkg-pwn-py   pkg-misc-py     pkg-blockchain-py
+#                                 (mounted dynamically onto pwn or bare debian py-tools)
+#
+#                    rt-jdk21 (shared glibc JDK 21 runtime -> exports javac)
+#                       /                      \
+#                  pkg-jadx                 pkg-ghidra
+#                         (mounted onto glibc pod-re)
+#
+#                    rt-rust (shared Rust 1.97.1 runtime -> cargo/rustc/clippy/...)
+#                                      |
+#                         (mounted dynamically onto pod-cc)
 layers:
   rt-python312:
     image: tooldock/real-rt-python312:local
@@ -24,6 +45,10 @@ layers:
       prepend:
         PATH: /opt/rt/py312/bin
         LD_LIBRARY_PATH: /opt/rt/py312/lib
+    exports:
+      - name: python3
+        bin: /opt/rt/py312/bin/python3
+        summary: "Shared Python 3.12 runtime composed with mounted ToolDock package layers"
 
   pkg-crypto-py:
     image: tooldock/real-pkg-crypto-py:local
@@ -33,14 +58,55 @@ layers:
       prepend:
         PYTHONPATH: /opt/pkgs/crypto-py/site-packages
 
-  pkg-sqlmap:
-    image: tooldock/real-pkg-sqlmap:local
-    mount_target: /opt/pkgs/sqlmap
+  pkg-web-py:
+    image: tooldock/real-pkg-web-py:local
+    mount_target: /opt/pkgs/web-py
     requires: [rt-python312]
     env:
       prepend:
-        PATH: /opt/pkgs/sqlmap/bin
-        PYTHONPATH: /opt/pkgs/sqlmap/site-packages
+        PATH: /opt/pkgs/web-py/bin
+        PYTHONPATH: /opt/pkgs/web-py/site-packages
+    exports:
+      - name: sqlmap
+        bin: /opt/pkgs/web-py/bin/sqlmap
+        summary: "sqlmap SQL injection testing tool"
+      - name: http
+        bin: /opt/pkgs/web-py/bin/http
+        summary: "HTTPie CLI HTTP client"
+
+  pkg-pwn-py:
+    image: tooldock/real-pkg-pwn-py:local
+    mount_target: /opt/pkgs/pwn-py
+    requires: [rt-python312]
+    env:
+      set:
+        PWNLIB_NOTERM: "1"
+      prepend:
+        PATH: /opt/pkgs/pwn-py/bin
+        PYTHONPATH: /opt/pkgs/pwn-py/site-packages
+    exports:
+      - name: pwn
+        bin: /opt/pkgs/pwn-py/bin/pwn
+        summary: "pwntools CLI helper (cyclic, asm, disasm, checksec, shellcraft)"
+      - name: checksec
+        bin: /opt/pkgs/pwn-py/bin/checksec
+        summary: "ELF security mitigation checker (RELRO, Canary, NX, PIE)"
+
+  pkg-misc-py:
+    image: tooldock/real-pkg-misc-py:local
+    mount_target: /opt/pkgs/misc-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PYTHONPATH: /opt/pkgs/misc-py/site-packages
+
+  pkg-blockchain-py:
+    image: tooldock/real-pkg-blockchain-py:local
+    mount_target: /opt/pkgs/blockchain-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PYTHONPATH: /opt/pkgs/blockchain-py/site-packages
 
   rt-jdk21:
     image: tooldock/real-rt-jdk21:local
@@ -50,6 +116,10 @@ layers:
         JAVA_HOME: /opt/rt/jdk21
       prepend:
         PATH: /opt/rt/jdk21/bin
+    exports:
+      - name: javac
+        bin: /opt/rt/jdk21/bin/javac
+        summary: "JDK 21 Java compiler (via shared glibc rt-jdk21)"
 
   pkg-jadx:
     image: tooldock/real-pkg-jadx:local
@@ -58,70 +128,153 @@ layers:
     env:
       prepend:
         PATH: /opt/pkgs/jadx/bin
+    exports:
+      - name: jadx
+        bin: /opt/pkgs/jadx/bin/jadx
+        summary: "JADX Android DEX/APK/Java decompiler (via shared rt-jdk21)"
+
+  pkg-ghidra:
+    image: tooldock/real-pkg-ghidra:local
+    mount_target: /opt/pkgs/ghidra
+    requires: [rt-jdk21]
+    env:
+      set:
+        GHIDRA_INSTALL_DIR: /opt/pkgs/ghidra
+      prepend:
+        PATH: /opt/pkgs/ghidra/support
+    exports:
+      - name: ghidra
+        bin: /opt/pkgs/ghidra/support/ghidra-headless
+        summary: "Ghidra 11.4 Headless Analyzer & Decompiler (accepts args with or without leading analyzeHeadless; via shared glibc rt-jdk21)"
+
+  rt-rust:
+    image: tooldock/real-rt-rust:local
+    mount_target: /opt/rt/rust
+    env:
+      set:
+        RUSTUP_HOME: /opt/rt/rust/rustup
+      prepend:
+        PATH: /opt/rt/rust/bin
+    exports:
+      - name: cargo
+        bin: /opt/rt/rust/bin/cargo
+        summary: "Rust Cargo package manager & build tool (via shared rt-rust layer on pod-cc)"
+      - name: rustc
+        bin: /opt/rt/rust/bin/rustc
+        summary: "Rust 1.97.1 compiler (via shared rt-rust layer)"
+      - name: rustfmt
+        bin: /opt/rt/rust/bin/rustfmt
+        summary: "Rust code formatter (via shared rt-rust layer)"
+      - name: cargo-clippy
+        bin: /opt/rt/rust/bin/cargo-clippy
+        summary: "Rust Clippy linter (via shared rt-rust layer)"
+      - name: rustdoc
+        bin: /opt/rt/rust/bin/rustdoc
+        summary: "Rust documentation generator (via shared rt-rust layer)"
+      - name: rustup
+        bin: /opt/rt/rust/bin/rustup
+        summary: "Rust toolchain inspector (via shared rt-rust layer)"
 
 pods:
-  # 1a. Bare stock debian:bookworm-slim (NO Python installed) + shared rt-python312 + pkg-crypto-py
-  crypto:
+  # Fallback unprivileged Python 3.12 layer host (unmodified stock debian:bookworm-slim).
+  # Only activated automatically by ToolDock when --layers requests rt-python312 layers
+  # and no higher-priority compatible pod (e.g. pwn) is active.
+  py-tools:
     image: debian:bookworm-slim
-    requires: [pkg-crypto-py]
-    exports:
-      - name: crypto-python
-        bin: /opt/rt/py312/bin/python3
-        summary: "Python 3.12 with numpy, z3-solver, pycryptodome, gmssl (via shared rt-python312)"
+    autostart: false
+    lazy: false
+    accepts_layers: [rt-python312]
+    layer_host_priority: 10
 
-  # 1b. Second bare stock debian:bookworm-slim sharing the EXACT SAME rt-python312 + pkg-sqlmap
-  web:
-    image: debian:bookworm-slim
-    requires: [pkg-sqlmap]
+  # 1. SageMath 10.10 (standalone heavy CAS pod via official conda-forge, lazy on-demand start)
+  sage:
+    image: tooldock/real-pod-sage:local
+    lazy: true
+    idle_timeout_sec: 180
     exports:
-      - name: sqlmap
-        bin: /opt/pkgs/sqlmap/bin/sqlmap
-        summary: "sqlmap SQL injection scanner (sharing rt-python312)"
+      - name: sage
+        bin: /usr/bin/sage
+        summary: "SageMath 10.10 CAS with fpylll, numpy, scipy, sympy, maxima, GMP, FLINT, PARI/GP, pycryptodome, z3"
+      - name: sage-python
+        bin: /usr/bin/sage
+        prepend_args: ["-python"]
+        summary: "SageMath 10.10 internal Python 3.12 with sage.all, fpylll, numpy, pycryptodome, z3"
 
-  # 2. Isolated SYS_PTRACE pod for real ELF debugging (gdb) & pwntools
+  # 2. Pwn & Binary Debugging (SYS_PTRACE isolated pod; hosts rt-python312 layers when active)
   pwn:
     image: tooldock/real-pod-pwn:local
+    lazy: false
     cap_add: [SYS_PTRACE]
     security_opt: ["seccomp:unconfined"]
+    requires: [pkg-pwn-py]
+    accepts_layers: [rt-python312]
+    layer_host_priority: 50
     exports:
       - name: gdb
         bin: /usr/bin/gdb
         summary: "GNU Debugger with SYS_PTRACE"
-      - name: pwn-gcc
+      - name: gcc
         bin: /usr/bin/gcc
-        summary: "GCC compiler inside pod-pwn"
-      - name: pwn-python
-        bin: /usr/bin/python3
-        summary: "Python 3 with pwntools"
+        summary: "GCC C compiler inside SYS_PTRACE pwn pod"
 
-  # 3. Native-arch RE pod: radare2 + shared rt-jdk21 + pkg-jadx (no Java baked into pod image)
+  # 3. Reverse Engineering (Debian Bookworm glibc pod + JDK 21 diamond: pkg-jadx & pkg-ghidra -> rt-jdk21)
   re:
     image: tooldock/real-pod-re:local
-    requires: [pkg-jadx]
+    lazy: false
+    requires: [pkg-jadx, pkg-ghidra]
+    accepts_layers: [rt-jdk21]
+    layer_host_priority: 10
     exports:
       - name: r2
         bin: /usr/bin/r2
-        summary: "radare2 binary analysis framework"
-      - name: jadx
-        bin: /opt/pkgs/jadx/bin/jadx
-        summary: "JADX Java/DEX decompiler (via shared rt-jdk21)"
-      - name: javac
-        bin: /opt/rt/jdk21/bin/javac
-        summary: "JDK 21 compiler (via shared rt-jdk21)"
+        summary: "radare2 6.2.6 binary analysis framework"
+      - name: objdump
+        bin: /usr/bin/objdump
+        summary: "Multi-arch GNU objdump disassembler (x86_64, aarch64, arm, riscv64)"
+      - name: llvm-objdump
+        bin: /usr/bin/llvm-objdump
+        summary: "LLVM multi-arch & eBPF object disassembler"
+      - name: bpftool
+        bin: /usr/sbin/bpftool
+        summary: "Linux eBPF ELF/BTF/program inspection utility"
+      - name: readelf
+        bin: /usr/bin/readelf
+        summary: "GNU readelf ELF header/section inspector"
+      - name: strings
+        bin: /usr/bin/strings
+        summary: "Extract printable strings from binaries"
 
-  # 4. Network capability isolated pod (CAP_NET_RAW / CAP_NET_ADMIN)
+  # 4a. Lightweight unprivileged Web CLI utilities (curl/dig)
+  web:
+    image: tooldock/real-pod-web:local
+    lazy: false
+    exports:
+      - name: curl
+        bin: /usr/bin/curl
+        summary: "curl HTTP/network transfer client"
+      - name: dig
+        bin: /usr/bin/dig
+        summary: "DNS lookup utility"
+
+  # 4b. Network Scanner (NET_RAW / NET_ADMIN isolated pod)
   net:
     image: tooldock/real-pod-net:local
+    lazy: false
     cap_add: [NET_RAW, NET_ADMIN]
     exports:
       - name: nmap
         bin: /usr/bin/nmap
-        summary: "nmap network scanner with NET_RAW/NET_ADMIN isolation"
+        summary: "nmap network/port scanner with NET_RAW/NET_ADMIN"
+      - name: nc
+        bin: /usr/bin/nc
+        summary: "netcat TCP/UDP utility"
 
-  # 5. Stateful Daemon Pod: supervised headless Chromium CDP (exclusive per client in multi-agent pools)
+  # 5a. Stateful Headless Chromium CDP Browser (exclusive per client, lazy on-demand start)
   browser:
     image: tooldock/real-pod-browser:local
     sharing: exclusive
+    lazy: true
+    idle_timeout_sec: 180
     shm_size: 1gb
     daemons:
       - name: chromium-cdp
@@ -131,6 +284,17 @@ pods:
           - --no-sandbox
           - --disable-gpu
           - --disable-dev-shm-usage
+          - --disable-background-networking
+          - --disable-component-update
+          - --disable-sync
+          - --disable-default-apps
+          - --metrics-recording-only
+          - --no-first-run
+          - --disable-features=NetworkTimeServiceQuerying,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,Translate
+          - --disable-domain-reliability
+          - --disable-breakpad
+          - --disable-client-side-phishing-detection
+          - --disable-component-extensions-with-background-pages
           - --remote-debugging-address=127.0.0.1
           - --remote-debugging-port=9222
           - about:blank
@@ -144,23 +308,185 @@ pods:
         summary: "Inspect running headless Chromium CDP daemon metadata"
       - name: browser-dump
         bin: /usr/bin/chromium
-        prepend_args: ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom"]
-        summary: "Render a URL or /workspace HTML file with JS execution and output DOM"
+        prepend_args:
+          - --headless=new
+          - --no-sandbox
+          - --disable-gpu
+          - --disable-dev-shm-usage
+          - --disable-background-networking
+          - --disable-component-update
+          - --disable-sync
+          - --disable-default-apps
+          - --metrics-recording-only
+          - --no-first-run
+          - --disable-features=NetworkTimeServiceQuerying,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,Translate
+          - --disable-domain-reliability
+          - --disable-breakpad
+          - --disable-client-side-phishing-detection
+          - --disable-component-extensions-with-background-pages
+          - --dump-dom
+        summary: "Render URL or /workspace HTML with JS execution and output DOM"
 
-  # 6. Heavyweight math Pod (on-demand): SageMath with built-in fpylll, numpy, GMP/FLINT/PARI
-  sage:
-    image: tooldock/real-pod-sage:local
-    autostart: false
+  # 5b. Forensics & Misc CLI Toolkit (Wireshark tshark, binwalk, exiftool, jq, rg, xxd, 7z)
+  misc:
+    image: tooldock/real-pod-misc:local
+    lazy: false
     exports:
-      - name: sage
-        bin: /usr/bin/sage
-        summary: "SageMath CAS with built-in fpylll, numpy, FLINT, PARI/GP"
-      - name: sage-python
-        bin: /usr/bin/sage
-        prepend_args: ["-python"]
-        summary: "SageMath internal Python with fpylll and numpy"
+      - name: tshark
+        bin: /usr/bin/tshark
+        summary: "Wireshark CLI packet analyzer (PCAP/PCAPNG)"
+      - name: capinfos
+        bin: /usr/bin/capinfos
+        summary: "Wireshark capture file metadata summary"
+      - name: binwalk
+        bin: /usr/bin/binwalk
+        summary: "Firmware & embedded file signature analysis/extraction"
+      - name: exiftool
+        bin: /usr/bin/exiftool
+        summary: "Image/media/PDF metadata inspector"
+      - name: jq
+        bin: /usr/bin/jq
+        summary: "Command-line JSON processor"
+      - name: rg
+        bin: /usr/bin/rg
+        summary: "ripgrep fast recursive search"
+      - name: xxd
+        bin: /usr/bin/xxd
+        summary: "Hexdump and reverse hexdump utility"
+      - name: file
+        bin: /usr/bin/file
+        summary: "Identify file magic types"
+      - name: 7z
+        bin: /usr/bin/7z
+        summary: "7-Zip multi-format archive extractor"
 
-# Blackbox Harness container running OpenAI Codex CLI (has NONE of the 10 tools installed)
+  # 6. Multi-Arch QEMU Emulation & Cross-Arch Remote Debugging (lazy on-demand start, unprivileged)
+  qemu:
+    image: tooldock/real-pod-qemu:local
+    lazy: true
+    idle_timeout_sec: 180
+    exports:
+      - name: qemu-x86_64
+        bin: /usr/bin/qemu-x86_64
+        summary: "User-mode x86-64 ELF emulator (multiarch amd64 libc preinstalled; use -strace or -g 12345 + gdb-multiarch)"
+      - name: qemu-i386
+        bin: /usr/bin/qemu-i386
+        summary: "User-mode 32-bit x86 (i386) ELF emulator (multiarch i386 libc preinstalled)"
+      - name: qemu-aarch64
+        bin: /usr/bin/qemu-aarch64
+        summary: "User-mode ARM64 (aarch64) ELF emulator"
+      - name: qemu-arm
+        bin: /usr/bin/qemu-arm
+        summary: "User-mode 32-bit ARM (armhf) ELF emulator (auto QEMU_LD_PREFIX=/usr/arm-linux-gnueabihf)"
+      - name: qemu-riscv64
+        bin: /usr/bin/qemu-riscv64
+        summary: "User-mode RISC-V 64-bit ELF emulator (auto QEMU_LD_PREFIX=/usr/riscv64-linux-gnu)"
+      - name: qemu-mips
+        bin: /usr/bin/qemu-mips
+        summary: "User-mode MIPS big-endian ELF emulator (auto QEMU_LD_PREFIX=/usr/mips-linux-gnu)"
+      - name: qemu-mipsel
+        bin: /usr/bin/qemu-mipsel
+        summary: "User-mode MIPS little-endian ELF emulator (auto QEMU_LD_PREFIX=/usr/mipsel-linux-gnu)"
+      - name: qemu-system-x86_64
+        bin: /usr/bin/qemu-system-x86_64
+        summary: "Full-system x86-64 VM/kernel/firmware emulator (-kernel/-initrd/-nographic/-s gdbstub)"
+      - name: qemu-system-aarch64
+        bin: /usr/bin/qemu-system-aarch64
+        summary: "Full-system ARM64 VM/kernel/firmware emulator (-machine virt -kernel/-initrd/-dtb/-s gdbstub)"
+      - name: qemu-system-arm
+        bin: /usr/bin/qemu-system-arm
+        summary: "Full-system 32-bit ARM VM/kernel/firmware emulator"
+      - name: qemu-system-riscv64
+        bin: /usr/bin/qemu-system-riscv64
+        summary: "Full-system RISC-V 64-bit VM/kernel/firmware emulator (with OpenSBI firmware)"
+      - name: qemu-img
+        bin: /usr/bin/qemu-img
+        summary: "QEMU disk image utility (create/info/convert qcow2/raw/vmdk)"
+      - name: gdb-multiarch
+        bin: /usr/bin/gdb-multiarch
+        summary: "Cross-arch GDB debugger (attach to QEMU -g/-s stub via target remote 127.0.0.1:<port> inside pod-qemu)"
+      - name: cpio
+        bin: /usr/bin/cpio
+        summary: "GNU cpio archive utility for unpacking/repacking Linux initramfs (rootfs.cpio.gz)"
+
+  # 7. Blockchain, Web3, Smart Contract Auditing & ZK Toolkit (lazy on-demand start, unprivileged)
+  blockchain:
+    image: tooldock/real-pod-blockchain:local
+    lazy: true
+    idle_timeout_sec: 180
+    exports:
+      - name: forge
+        bin: /usr/local/bin/forge
+        summary: "Foundry Solidity build, test, fuzz, invariant & script runner"
+      - name: cast
+        bin: /usr/local/bin/cast
+        summary: "Foundry EVM CLI for RPC calls, transactions, ABI encode/decode, storage, keccak & wallets"
+      - name: anvil
+        bin: /usr/local/bin/anvil
+        summary: "Foundry local Ethereum devnet & RPC forking node"
+      - name: chisel
+        bin: /usr/local/bin/chisel
+        summary: "Foundry interactive Solidity REPL"
+      - name: solc
+        bin: /usr/local/bin/solc
+        summary: "Solidity compiler managed by solc-select (offline preloaded: 0.8.28 default, 0.8.24, 0.8.20, 0.7.6, 0.6.12)"
+      - name: solc-select
+        bin: /usr/local/bin/solc-select
+        summary: "Solidity multi-version compiler manager (list, install & switch solc versions)"
+      - name: slither
+        bin: /usr/local/bin/slither
+        summary: "Trail of Bits Slither Solidity static analyzer & vulnerability detector (with crytic-compile)"
+      - name: vyper
+        bin: /usr/local/bin/vyper
+        summary: "Vyper EVM smart contract compiler"
+      - name: circom
+        bin: /usr/local/bin/circom
+        summary: "Circom 2.2.3 ZK-SNARK arithmetic circuit compiler (R1CS/WASM/C++ witness generator)"
+      - name: snarkjs
+        bin: /usr/local/bin/snarkjs
+        summary: "SnarkJS Groth16/PLONK/FFLONK ZK proof, setup, witness, verify & Solidity verifier CLI"
+      - name: zk-node
+        bin: /usr/local/bin/zk-node
+        summary: "Node.js 22 LTS preloaded with NODE_PATH for snarkjs, circomlibjs & ethers (does not shadow harness node)"
+
+  # 8. Shared Native C/C++/LLVM Build Pod (lazy on-demand start, unprivileged; also hosts rt-rust & future native runtime layers)
+  cc:
+    image: tooldock/real-pod-cc:local
+    lazy: true
+    idle_timeout_sec: 180
+    accepts_layers: [rt-rust]
+    layer_host_priority: 20
+    exports:
+      - name: clang
+        bin: /usr/bin/clang
+        summary: "Clang C compiler (LLVM 14, with libclang-dev & standard Debian sysroot)"
+      - name: clang++
+        bin: /usr/bin/clang++
+        summary: "Clang++ C++ compiler (LLVM 14)"
+      - name: g++
+        bin: /usr/bin/g++
+        summary: "GNU G++ C++ compiler (gcc/cc also installed inside pod for FFI/build scripts)"
+      - name: lld
+        bin: /usr/bin/ld.lld
+        summary: "LLVM LLD fast ELF linker"
+      - name: cmake
+        bin: /usr/bin/cmake
+        summary: "CMake cross-platform build system generator"
+      - name: ninja
+        bin: /usr/bin/ninja
+        summary: "Ninja fast small build system"
+      - name: make
+        bin: /usr/bin/make
+        summary: "GNU Make build automation tool"
+      - name: pkg-config
+        bin: /usr/bin/pkg-config
+        summary: "pkg-config library compile/link flags helper"
+      - name: nasm
+        bin: /usr/bin/nasm
+        summary: "Netwide Assembler (x86/x86-64)"
+
+# Blackbox Harness container running OpenAI Codex CLI (has NONE of the tools installed locally).
+# Pass `--no-harness` to `tooldock render` / `tooldock up` when attaching your own external Harness.
 harness:
   image: tooldock/real-harness-codex:local
   command: ["sleep", "infinity"]
